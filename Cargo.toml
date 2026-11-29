@@ -50,7 +50,7 @@ image = { version = "0.25.10", default-features = false, features = [
     "webp",
 ] }
 kurbo = "0.13"
-lru = "0.16"
+lru = "0.19"
 maplibre-expr = "0.3.2"
 mvt-reader = "2.4.0"
 nami = "0.13"
