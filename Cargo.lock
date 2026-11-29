@@ -2000,7 +2000,7 @@ dependencies = [
  "keyboard-types",
  "kurbo",
  "libc",
- "lru 0.19.2",
+ "lru",
  "nami",
  "native-executor",
  "ndk",
@@ -3016,15 +3016,6 @@ name = "log"
 version = "0.4.35"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
-
-[[package]]
-name = "lru"
-version = "0.16.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7f66e8d5d03f609abc3a39e6f08e4164ebf1447a732906d39eb9b99b7919ef39"
-dependencies = [
- "hashbrown 0.16.1",
-]
 
 [[package]]
 name = "lru"
@@ -6556,7 +6547,7 @@ dependencies = [
  "getrandom 0.2.17",
  "image",
  "kurbo",
- "lru 0.16.4",
+ "lru",
  "maplibre-expr",
  "mvt-reader",
  "nami",
