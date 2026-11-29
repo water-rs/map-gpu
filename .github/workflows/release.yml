@@ -28,7 +28,10 @@ jobs:
         with:
           fetch-depth: 0
       - uses: dtolnay/rust-toolchain@stable
-      - uses: ./.github/actions/linux-deps
+      - uses: water-rs/.github/.github/actions/setup-linux-deps@main
+        with:
+          profile: desktop
+          runtime-fonts: "false"
       # The water-rs fork of release-plz (from release-plz-v0.3.161, the version
       # release-plz-action@v0.5 pins) treats a package it cannot compare with the
       # registry as changed instead of aborting: stock release-plz walks back to
@@ -68,7 +71,10 @@ jobs:
         with:
           fetch-depth: 0
       - uses: dtolnay/rust-toolchain@stable
-      - uses: ./.github/actions/linux-deps
+      - uses: water-rs/.github/.github/actions/setup-linux-deps@main
+        with:
+          profile: desktop
+          runtime-fonts: "false"
       # The water-rs fork of release-plz (from release-plz-v0.3.161, the version
       # release-plz-action@v0.5 pins) treats a package it cannot compare with the
       # registry as changed instead of aborting: stock release-plz walks back to

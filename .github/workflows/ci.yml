@@ -43,7 +43,10 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - name: Install Linux dependencies
         if: runner.os == 'Linux'
-        uses: ./.github/actions/linux-deps
+        uses: water-rs/.github/.github/actions/setup-linux-deps@main
+        with:
+          profile: desktop
+          gpu: "true"
       # `shaderloom` compiles WGSL to DXIL on Windows through `dxc`
       - name: Install DirectX Shader Compiler
         if: runner.os == 'Windows'
@@ -106,7 +109,11 @@ jobs:
           components: clippy, rustfmt
           targets: wasm32-unknown-unknown
       - name: Install Linux dependencies
-        uses: ./.github/actions/linux-deps
+        uses: water-rs/.github/.github/actions/setup-linux-deps@main
+        with:
+          profile: desktop
+          gpu: "true"
+          runtime-fonts: "false"
       - uses: Swatinem/rust-cache@v2
       - run: cargo fmt --all -- --check
       - run: cargo clippy --workspace --all-targets --all-features -- -D warnings
@@ -142,7 +149,11 @@ jobs:
         with:
           toolchain: ${{ steps.msrv.outputs.version }}
       - name: Install Linux dependencies
-        uses: ./.github/actions/linux-deps
+        uses: water-rs/.github/.github/actions/setup-linux-deps@main
+        with:
+          profile: desktop
+          gpu: "true"
+          runtime-fonts: "false"
       - uses: Swatinem/rust-cache@v2
       # Proof in the log that the floor is what compiled, so a later change to
       # the pin or the action cannot quietly make this a second stable run.
