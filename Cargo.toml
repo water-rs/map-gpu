@@ -33,7 +33,6 @@ default = []
 
 [dependencies]
 arc-swap = "1"
-blocking = "1.7.0"
 # The map records into its own retained Cherenkov surface, so the engine is a
 # direct dependency; both are the framework's, resolved by the patch table
 # below to the same commit as `waterui-graphics`.
@@ -58,7 +57,6 @@ native-executor = "0.8.0"
 # Label shaping borrows the `parley` context inside the host's shared
 # `FontCollection`; font discovery belongs to the host, never this crate.
 parley = { version = "0.12", default-features = false }
-rayon = "1.12"
 rustc-hash = "2"
 serde = { version = "1.0", default-features = false, features = ["derive", "alloc"] }
 serde_json = "1.0"
@@ -82,8 +80,13 @@ zenwave = { version = "0.12.0", default-features = false, features = ["hyper-bac
 [target.'cfg(all(not(target_arch = "wasm32"), not(any(target_vendor = "apple", target_os = "android"))))'.dependencies]
 zenwave = { version = "0.12.0", default-features = false, features = ["hyper-backend", "rustls"] }
 
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+blocking = "1.7.0"
+rayon = "1.12"
+
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 getrandom = { version = "0.2", features = ["js"] }
+wasm-bindgen-futures = { version = "0.4", default-features = false }
 web-time = "1"
 zenwave = { version = "0.12.0", default-features = false }
 
