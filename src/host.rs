@@ -17,6 +17,8 @@
 //! and layers crossing a zoom threshold — records again, each in its own
 //! region.
 
+#[cfg(target_arch = "wasm32")]
+use std::cell::Cell;
 use std::{
     cell::RefCell,
     rc::Rc,
@@ -80,11 +82,23 @@ pub struct Shared {
     output: ArcSwapOption<Output>,
     /// Whether the camera is moving and the next frame is wanted.
     animating: AtomicBool,
+    /// Whether map state or the Cherenkov surface changed since the last
+    /// browser render began, so a present-only redraw does not loop renders.
+    #[cfg(target_arch = "wasm32")]
+    dirty: AtomicBool,
 }
 
 impl Shared {
     /// Wakes an idle host for another frame.
     pub(crate) fn wake(&self) {
+        #[cfg(target_arch = "wasm32")]
+        self.dirty.store(true, Ordering::Release);
+        self.request_present();
+    }
+
+    /// Asks the host to present the latest output without marking the map dirty
+    /// for another async render pass.
+    fn request_present(&self) {
         if let Some(redraw) = &*self.redraw.load() {
             redraw.request_redraw();
         }
@@ -253,8 +267,8 @@ struct Drawing {
 }
 
 impl Drawing {
-    fn new(device: Arc<Handles>, view: View, redraw: Option<Arc<RedrawHandle>>) -> Self {
-        let engine = Engine::<Gpu>::new(GpuConfig {
+    fn gpu_config(device: &Handles) -> GpuConfig {
+        GpuConfig {
             device: Some(SharedDevice {
                 instance: device.instance.clone(),
                 adapter: device.adapter.clone(),
@@ -262,16 +276,16 @@ impl Drawing {
                 queue: device.queue.clone(),
             }),
             ..GpuConfig::default()
-        })
-        .expect("the map engine must start on the host's device");
-        let (target, textures) = TextureTarget::new(view.pixels);
-        let surface: Surface<Gpu> = engine
-            .surface(target, move || {
-                if let Some(redraw) = &redraw {
-                    redraw.request_redraw();
-                }
-            })
-            .expect("the map surface must open on the host's device");
+        }
+    }
+
+    fn finish(
+        device: Arc<Handles>,
+        engine: Engine<Gpu>,
+        surface: Surface<Gpu>,
+        textures: mpsc::Receiver<wgpu::Texture>,
+        view: View,
+    ) -> Self {
         let texture = textures
             .try_recv()
             .expect("a texture target publishes its texture when its surface opens");
@@ -284,16 +298,85 @@ impl Drawing {
             view,
         }
     }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn new(device: Arc<Handles>, view: View, shared: Arc<Shared>) -> Self {
+        let engine = Engine::<Gpu>::new(Self::gpu_config(&device))
+            .expect("the map engine must start on the host's device");
+        let (target, textures) = TextureTarget::new(view.pixels);
+        let surface: Surface<Gpu> = engine
+            .surface(target, move || shared.wake())
+            .expect("the map surface must open on the host's device");
+        Self::finish(device, engine, surface, textures, view)
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    #[expect(
+        clippy::future_not_send,
+        reason = "wasm32 is single-threaded and the browser engine's futures run on the page's event loop"
+    )]
+    async fn new_async(device: Arc<Handles>, view: View, shared: Arc<Shared>) -> Self {
+        let engine = Engine::<Gpu>::new(Self::gpu_config(&device))
+            .await
+            .expect("the map engine must start on the host's device");
+        let (target, textures) = TextureTarget::new(view.pixels);
+        let surface: Surface<Gpu> = engine
+            .surface(target, move || shared.wake())
+            .await
+            .expect("the map surface must open on the host's device");
+        Self::finish(device, engine, surface, textures, view)
+    }
+
+    /// Resizes and updates the retained surface for `view`, returning whether
+    /// the camera is still moving.
+    fn prepare(&mut self, scene: &mut MapScene, view: View) -> bool {
+        if self.view != view {
+            if self.view.pixels != view.pixels {
+                self.retained
+                    .surface()
+                    .resize(view.pixels)
+                    .expect("the map surface must resize with its content");
+            }
+            self.view = view;
+        }
+        self.retained
+            .surface()
+            .display(Display {
+                scale: f64::from(view.scale),
+                headroom: 1.0,
+            })
+            .expect("the map surface must accept its display scale");
+        self.retained
+            .update(&self.engine, scene, view.pixels, view.scale)
+    }
+
+    /// Publishes the latest rendered surface texture and animation state into
+    /// `shared`.
+    fn publish(&mut self, shared: &Shared, pixels: (u32, u32), animating: bool) {
+        while let Ok(texture) = self.textures.try_recv() {
+            self.texture = Some(texture);
+        }
+        let texture = self
+            .texture
+            .clone()
+            .expect("a rendered surface has a texture");
+        shared
+            .output
+            .store(Some(Arc::new(Output { texture, pixels })));
+        shared.animating.store(animating, Ordering::Relaxed);
+    }
 }
 
 /// The UI-thread half: the map's state and, once the host's device is known,
 /// its drawing.
+#[cfg(not(target_arch = "wasm32"))]
 struct Host {
     shared: Arc<Shared>,
     scene: Rc<RefCell<MapScene>>,
     drawing: Option<Drawing>,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl Host {
     /// Brings the surface up to date for this frame and renders it.
     fn drive(&mut self) {
@@ -312,50 +395,159 @@ impl Host {
                 if previous.is_some() {
                     self.scene.borrow_mut().engine_replaced();
                 }
-                Drawing::new(device, view, self.shared.redraw.load_full())
+                Drawing::new(device, view, Arc::clone(&self.shared))
             }
         };
         let drawing = self.drawing.insert(drawing);
-        if drawing.view != view {
-            if drawing.view.pixels != view.pixels {
-                drawing
-                    .retained
-                    .surface()
-                    .resize(view.pixels)
-                    .expect("the map surface must resize with its content");
-            }
-            drawing.view = view;
-        }
-        drawing
-            .retained
-            .surface()
-            .display(Display {
-                scale: f64::from(view.scale),
-                headroom: 1.0,
-            })
-            .expect("the map surface must accept its display scale");
-        let animating = drawing.retained.update(
-            &drawing.engine,
-            &mut self.scene.borrow_mut(),
-            view.pixels,
-            view.scale,
-        );
+        let animating = drawing.prepare(&mut self.scene.borrow_mut(), view);
         drawing
             .engine
             .render(FrameTime::now())
             .expect("the map surface must render");
-        while let Ok(texture) = drawing.textures.try_recv() {
-            drawing.texture = Some(texture);
+        drawing.publish(&self.shared, view.pixels, animating);
+    }
+}
+
+/// The UI-thread half on `wasm32`, where Cherenkov's engine initialization,
+/// surface creation and frame render return futures driven on the browser event
+/// loop.
+#[cfg(target_arch = "wasm32")]
+struct Host {
+    shared: Arc<Shared>,
+    scene: Rc<RefCell<MapScene>>,
+    drawing: RefCell<Option<Drawing>>,
+    in_flight: Cell<bool>,
+    pending: Cell<bool>,
+}
+
+#[cfg(target_arch = "wasm32")]
+impl Host {
+    fn needs_render(&self, device: &Arc<Handles>, view: View) -> bool {
+        self.shared.dirty.load(Ordering::Acquire)
+            || self.shared.animating.load(Ordering::Relaxed)
+            || self
+                .drawing
+                .borrow()
+                .as_ref()
+                .is_none_or(|drawing| !Arc::ptr_eq(&drawing.device, device) || drawing.view != view)
+    }
+
+    /// Brings the surface up to date for this frame and renders it asynchronously
+    /// without overlapping browser engine operations.
+    fn drive(self: &Rc<Self>) {
+        if self.in_flight.get() {
+            self.pending.set(true);
+            return;
         }
-        let texture = drawing
-            .texture
-            .clone()
-            .expect("a rendered surface has a texture");
-        self.shared.output.store(Some(Arc::new(Output {
-            texture,
-            pixels: view.pixels,
-        })));
-        self.shared.animating.store(animating, Ordering::Relaxed);
+        let Some(device) = self.shared.device.load_full() else {
+            return;
+        };
+        let view = **self.shared.view.load();
+        if view.pixels.0 == 0 || view.pixels.1 == 0 {
+            return;
+        }
+        if !self.needs_render(&device, view) {
+            return;
+        }
+        self.in_flight.set(true);
+        let drawing = self.drawing.borrow_mut().take();
+        let weak = Rc::downgrade(self);
+        wasm_bindgen_futures::spawn_local(async move {
+            Self::run_async(weak, drawing).await;
+        });
+    }
+
+    #[expect(
+        clippy::future_not_send,
+        reason = "wasm32 is single-threaded and the browser engine's futures run on the page's event loop"
+    )]
+    async fn run_async(weak: std::rc::Weak<Self>, mut drawing: Option<Drawing>) {
+        loop {
+            let Some(host) = weak.upgrade() else {
+                return;
+            };
+            host.pending.set(false);
+            let device = host.shared.device.load_full();
+            let view = **host.shared.view.load();
+            let shared = Arc::clone(&host.shared);
+            let scene = Rc::clone(&host.scene);
+            drop(host);
+
+            if let Some(device) = device
+                && view.pixels.0 > 0
+                && view.pixels.1 > 0
+            {
+                let mut current = match drawing.take() {
+                    Some(existing) if Arc::ptr_eq(&existing.device, &device) => existing,
+                    // A device the host replaced took the old engine's
+                    // resources with it: forget them, and draw again on the new
+                    // one.
+                    previous => {
+                        if previous.is_some() {
+                            scene.borrow_mut().engine_replaced();
+                        }
+                        drop(previous);
+                        Drawing::new_async(device, view, Arc::clone(&shared)).await
+                    }
+                };
+                if weak.strong_count() == 0 {
+                    return;
+                }
+                if shared
+                    .device
+                    .load_full()
+                    .is_some_and(|latest| !Arc::ptr_eq(&current.device, &latest))
+                {
+                    drawing = Some(current);
+                    continue;
+                }
+                let latest_view = **shared.view.load();
+                let view = if latest_view.pixels.0 > 0 && latest_view.pixels.1 > 0 {
+                    latest_view
+                } else {
+                    view
+                };
+                // Clear before preparing/rendering so any wake arriving during
+                // `render().await` triggers a follow-up pass.
+                shared.dirty.store(false, Ordering::Release);
+                let animating = current.prepare(&mut scene.borrow_mut(), view);
+                current
+                    .engine
+                    .render(FrameTime::now())
+                    .await
+                    .expect("the map surface must render");
+                if weak.strong_count() == 0 {
+                    return;
+                }
+                current.publish(&shared, view.pixels, animating);
+                shared.request_present();
+                drawing = Some(current);
+            }
+
+            let Some(host) = weak.upgrade() else {
+                return;
+            };
+            let device_or_view_changed = drawing.as_ref().is_some_and(|current| {
+                let latest_view = **host.shared.view.load();
+                let view_changed = latest_view.pixels.0 > 0
+                    && latest_view.pixels.1 > 0
+                    && latest_view != current.view;
+                let device_changed = host
+                    .shared
+                    .device
+                    .load_full()
+                    .is_some_and(|latest| !Arc::ptr_eq(&current.device, &latest));
+                view_changed || device_changed
+            });
+            let rerun = host.shared.dirty.load(Ordering::Acquire)
+                || device_or_view_changed
+                || (host.pending.replace(false) && host.shared.animating.load(Ordering::Relaxed));
+            if !rerun {
+                *host.drawing.borrow_mut() = drawing;
+                host.in_flight.set(false);
+                return;
+            }
+        }
     }
 }
 
@@ -364,13 +556,27 @@ pub fn view(scene: MapScene) -> GpuView<impl GpuContent<Params = ()>> {
     let shared = scene.shared();
     let interactive = scene.wants_input_events();
     let scene = Rc::new(RefCell::new(scene));
-    let host = RefCell::new(Host {
-        shared: Arc::clone(&shared),
-        scene: Rc::clone(&scene),
-        drawing: None,
-    });
-    let view =
-        GpuView::new(MapContent { shared, blit: None }).on_frame(move || host.borrow_mut().drive());
+    #[cfg(not(target_arch = "wasm32"))]
+    let on_frame = {
+        let host = RefCell::new(Host {
+            shared: Arc::clone(&shared),
+            scene: Rc::clone(&scene),
+            drawing: None,
+        });
+        move || host.borrow_mut().drive()
+    };
+    #[cfg(target_arch = "wasm32")]
+    let on_frame = {
+        let host = Rc::new(Host {
+            shared: Arc::clone(&shared),
+            scene: Rc::clone(&scene),
+            drawing: RefCell::new(None),
+            in_flight: Cell::new(false),
+            pending: Cell::new(false),
+        });
+        move || host.drive()
+    };
+    let view = GpuView::new(MapContent { shared, blit: None }).on_frame(on_frame);
     if interactive {
         view.on_input(move |event: &SurfaceInputEvent| scene.borrow_mut().input(event))
     } else {
