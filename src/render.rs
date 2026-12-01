@@ -28,7 +28,7 @@ use nami::{Binding, Computed, Signal, SignalExt as _, binding, watcher::BoxWatch
 use parley::{LayoutContext, PositionedLayoutItem, StyleProperty};
 #[cfg(not(target_arch = "wasm32"))]
 use rayon::prelude::*;
-use waterui_core::animation::Animation;
+use waterui_animation::animation::Animation;
 use waterui_core::id::Id;
 use waterui_graphics::{
     GpuContent, GpuView,

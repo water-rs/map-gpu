@@ -29,9 +29,8 @@ use std::{
 
 use nami::{Binding, Computed, Signal as _, SignalExt as _, binding, watcher::BoxWatcherGuard};
 use waterui_accessibility::{AccessibilityLabel, AccessibilityRole};
-use waterui_core::{
-    AnyView, Environment, Metadata, Str, animation::Animation, contract_violation, plugin::Plugin,
-};
+use waterui_animation::animation::Animation;
+use waterui_core::{AnyView, Environment, Metadata, Str, contract_violation, plugin::Plugin};
 use waterui_interaction::gesture::{
     DragEvent, DragGesture, GestureObserver, GesturePhase, MagnificationEvent, MagnificationGesture,
 };
