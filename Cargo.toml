@@ -64,6 +64,7 @@ thiserror = "2.0.19"
 tracing = "0.1.44"
 url = "2.5"
 waterui-accessibility = { version = "0.5.1", git = "https://github.com/water-rs/waterui", branch = "main" }
+waterui-animation = { version = "0.5.1", git = "https://github.com/water-rs/waterui", branch = "main" }
 waterui-core = { version = "0.5.0" }
 waterui-graphics = { version = "0.5.0" }
 waterui-interaction = { version = "0.5.1", git = "https://github.com/water-rs/waterui", branch = "main" }
