@@ -731,7 +731,7 @@ dependencies = [
 [[package]]
 name = "cherenkov"
 version = "0.1.0"
-source = "git+https://github.com/water-rs/waterui?branch=refactor%2F5392-encapsulate-parley#02e3dd798123b01cd3c14271e33fdc47acb4a425"
+source = "git+https://github.com/water-rs/waterui?branch=main#f25890c24454865f71e77c01aecefa77c4d5e3a0"
 dependencies = [
  "arc-swap",
  "async-channel",
@@ -755,7 +755,7 @@ dependencies = [
 [[package]]
 name = "cherenkov-cpu"
 version = "0.1.0"
-source = "git+https://github.com/water-rs/waterui?branch=refactor%2F5392-encapsulate-parley#02e3dd798123b01cd3c14271e33fdc47acb4a425"
+source = "git+https://github.com/water-rs/waterui?branch=main#f25890c24454865f71e77c01aecefa77c4d5e3a0"
 dependencies = [
  "arrayvec",
  "cherenkov",
@@ -779,7 +779,7 @@ dependencies = [
 [[package]]
 name = "cherenkov-gpu"
 version = "0.1.0"
-source = "git+https://github.com/water-rs/waterui?branch=refactor%2F5392-encapsulate-parley#02e3dd798123b01cd3c14271e33fdc47acb4a425"
+source = "git+https://github.com/water-rs/waterui?branch=main#f25890c24454865f71e77c01aecefa77c4d5e3a0"
 dependencies = [
  "ash",
  "block2 0.6.2",
@@ -834,7 +834,7 @@ dependencies = [
 [[package]]
 name = "cherenkov-record"
 version = "0.1.0"
-source = "git+https://github.com/water-rs/waterui?branch=refactor%2F5392-encapsulate-parley#02e3dd798123b01cd3c14271e33fdc47acb4a425"
+source = "git+https://github.com/water-rs/waterui?branch=main#f25890c24454865f71e77c01aecefa77c4d5e3a0"
 dependencies = [
  "cherenkov-shader",
  "color",
@@ -853,7 +853,7 @@ dependencies = [
 [[package]]
 name = "cherenkov-shader"
 version = "0.1.0"
-source = "git+https://github.com/water-rs/waterui?branch=refactor%2F5392-encapsulate-parley#02e3dd798123b01cd3c14271e33fdc47acb4a425"
+source = "git+https://github.com/water-rs/waterui?branch=main#f25890c24454865f71e77c01aecefa77c4d5e3a0"
 dependencies = [
  "half",
  "naga",
@@ -863,7 +863,7 @@ dependencies = [
 [[package]]
 name = "cherenkov-simd"
 version = "0.1.0"
-source = "git+https://github.com/water-rs/waterui?branch=refactor%2F5392-encapsulate-parley#02e3dd798123b01cd3c14271e33fdc47acb4a425"
+source = "git+https://github.com/water-rs/waterui?branch=main#f25890c24454865f71e77c01aecefa77c4d5e3a0"
 dependencies = [
  "fearless_simd",
 ]
@@ -871,7 +871,7 @@ dependencies = [
 [[package]]
 name = "cherenkov-stroke"
 version = "0.1.0"
-source = "git+https://github.com/water-rs/waterui?branch=refactor%2F5392-encapsulate-parley#02e3dd798123b01cd3c14271e33fdc47acb4a425"
+source = "git+https://github.com/water-rs/waterui?branch=main#f25890c24454865f71e77c01aecefa77c4d5e3a0"
 dependencies = [
  "kurbo",
  "num-bigint",
@@ -881,7 +881,7 @@ dependencies = [
 [[package]]
 name = "cocoa-ui"
 version = "0.1.0"
-source = "git+https://github.com/water-rs/waterui?branch=refactor%2F5392-encapsulate-parley#02e3dd798123b01cd3c14271e33fdc47acb4a425"
+source = "git+https://github.com/water-rs/waterui?branch=main#f25890c24454865f71e77c01aecefa77c4d5e3a0"
 dependencies = [
  "bitflags",
  "block2 0.6.2",
@@ -1494,7 +1494,7 @@ dependencies = [
 [[package]]
 name = "filtrate"
 version = "0.2.1"
-source = "git+https://github.com/water-rs/waterui?branch=refactor%2F5392-encapsulate-parley#02e3dd798123b01cd3c14271e33fdc47acb4a425"
+source = "git+https://github.com/water-rs/waterui?branch=main#f25890c24454865f71e77c01aecefa77c4d5e3a0"
 dependencies = [
  "blocking",
  "bytemuck",
@@ -1517,7 +1517,7 @@ dependencies = [
 [[package]]
 name = "filtrate-core"
 version = "0.2.0"
-source = "git+https://github.com/water-rs/waterui?branch=refactor%2F5392-encapsulate-parley#02e3dd798123b01cd3c14271e33fdc47acb4a425"
+source = "git+https://github.com/water-rs/waterui?branch=main#f25890c24454865f71e77c01aecefa77c4d5e3a0"
 dependencies = [
  "askama",
 ]
@@ -1525,7 +1525,7 @@ dependencies = [
 [[package]]
 name = "filtrate-derive"
 version = "0.1.0"
-source = "git+https://github.com/water-rs/waterui?branch=refactor%2F5392-encapsulate-parley#02e3dd798123b01cd3c14271e33fdc47acb4a425"
+source = "git+https://github.com/water-rs/waterui?branch=main#f25890c24454865f71e77c01aecefa77c4d5e3a0"
 dependencies = [
  "proc-macro-crate",
  "proc-macro2",
@@ -2134,7 +2134,7 @@ checksum = "df3b46402a9d5adb4c86a0cf463f42e19994e3ee891101b1841f30a545cb49a9"
 [[package]]
 name = "hydrolysis"
 version = "0.3.1"
-source = "git+https://github.com/water-rs/waterui?branch=refactor%2F5392-encapsulate-parley#02e3dd798123b01cd3c14271e33fdc47acb4a425"
+source = "git+https://github.com/water-rs/waterui?branch=main#f25890c24454865f71e77c01aecefa77c4d5e3a0"
 dependencies = [
  "accesskit",
  "accesskit_ios",
@@ -2230,7 +2230,7 @@ dependencies = [
 [[package]]
 name = "hydrolysis-style"
 version = "0.5.1"
-source = "git+https://github.com/water-rs/waterui?branch=refactor%2F5392-encapsulate-parley#02e3dd798123b01cd3c14271e33fdc47acb4a425"
+source = "git+https://github.com/water-rs/waterui?branch=main#f25890c24454865f71e77c01aecefa77c4d5e3a0"
 dependencies = [
  "cherenkov-record",
  "kurbo",
@@ -4592,9 +4592,9 @@ checksum = "5be167a7af36ee22fe3115051bc51f6e6c7054c9348e28deb4f49bd6f705a315"
 
 [[package]]
 name = "pin-project-lite"
-version = "0.2.18"
+version = "0.2.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c938015719552d665fd0553b90d96cd7ff58e83e4c061ca99e6bb78865a72752"
+checksum = "f120c8d5021b34abd2f2ffd7ee96687cbcd6c54a3e68d86b6169f4a5cd480ffe"
 
 [[package]]
 name = "piper"
@@ -6482,7 +6482,7 @@ dependencies = [
 [[package]]
 name = "waterui"
 version = "0.5.2"
-source = "git+https://github.com/water-rs/waterui?branch=refactor%2F5392-encapsulate-parley#02e3dd798123b01cd3c14271e33fdc47acb4a425"
+source = "git+https://github.com/water-rs/waterui?branch=main#f25890c24454865f71e77c01aecefa77c4d5e3a0"
 dependencies = [
  "waterui-internal",
 ]
@@ -6490,7 +6490,7 @@ dependencies = [
 [[package]]
 name = "waterui-accessibility"
 version = "0.5.1"
-source = "git+https://github.com/water-rs/waterui?branch=refactor%2F5392-encapsulate-parley#02e3dd798123b01cd3c14271e33fdc47acb4a425"
+source = "git+https://github.com/water-rs/waterui?branch=main#f25890c24454865f71e77c01aecefa77c4d5e3a0"
 dependencies = [
  "nami",
  "suiteki",
@@ -6501,7 +6501,7 @@ dependencies = [
 [[package]]
 name = "waterui-animation"
 version = "0.5.1"
-source = "git+https://github.com/water-rs/waterui?branch=refactor%2F5392-encapsulate-parley#02e3dd798123b01cd3c14271e33fdc47acb4a425"
+source = "git+https://github.com/water-rs/waterui?branch=main#f25890c24454865f71e77c01aecefa77c4d5e3a0"
 dependencies = [
  "nami",
  "smallvec",
@@ -6514,7 +6514,7 @@ dependencies = [
 [[package]]
 name = "waterui-apple-menu"
 version = "0.5.1"
-source = "git+https://github.com/water-rs/waterui?branch=refactor%2F5392-encapsulate-parley#02e3dd798123b01cd3c14271e33fdc47acb4a425"
+source = "git+https://github.com/water-rs/waterui?branch=main#f25890c24454865f71e77c01aecefa77c4d5e3a0"
 dependencies = [
  "cocoa-ui",
  "nami",
@@ -6526,7 +6526,7 @@ dependencies = [
 [[package]]
 name = "waterui-assets"
 version = "0.5.1"
-source = "git+https://github.com/water-rs/waterui?branch=refactor%2F5392-encapsulate-parley#02e3dd798123b01cd3c14271e33fdc47acb4a425"
+source = "git+https://github.com/water-rs/waterui?branch=main#f25890c24454865f71e77c01aecefa77c4d5e3a0"
 dependencies = [
  "blocking",
  "memmap2",
@@ -6539,7 +6539,7 @@ dependencies = [
 [[package]]
 name = "waterui-assets-core"
 version = "0.5.1"
-source = "git+https://github.com/water-rs/waterui?branch=refactor%2F5392-encapsulate-parley#02e3dd798123b01cd3c14271e33fdc47acb4a425"
+source = "git+https://github.com/water-rs/waterui?branch=main#f25890c24454865f71e77c01aecefa77c4d5e3a0"
 dependencies = [
  "blocking",
  "tempfile",
@@ -6549,7 +6549,7 @@ dependencies = [
 [[package]]
 name = "waterui-assets-macros"
 version = "0.5.1"
-source = "git+https://github.com/water-rs/waterui?branch=refactor%2F5392-encapsulate-parley#02e3dd798123b01cd3c14271e33fdc47acb4a425"
+source = "git+https://github.com/water-rs/waterui?branch=main#f25890c24454865f71e77c01aecefa77c4d5e3a0"
 dependencies = [
  "proc-macro-crate",
  "proc-macro2",
@@ -6562,7 +6562,7 @@ dependencies = [
 [[package]]
 name = "waterui-assets-planner"
 version = "0.5.1"
-source = "git+https://github.com/water-rs/waterui?branch=refactor%2F5392-encapsulate-parley#02e3dd798123b01cd3c14271e33fdc47acb4a425"
+source = "git+https://github.com/water-rs/waterui?branch=main#f25890c24454865f71e77c01aecefa77c4d5e3a0"
 dependencies = [
  "cargo_metadata",
  "heck",
@@ -6578,7 +6578,7 @@ dependencies = [
 [[package]]
 name = "waterui-backend-core"
 version = "0.5.2"
-source = "git+https://github.com/water-rs/waterui?branch=refactor%2F5392-encapsulate-parley#02e3dd798123b01cd3c14271e33fdc47acb4a425"
+source = "git+https://github.com/water-rs/waterui?branch=main#f25890c24454865f71e77c01aecefa77c4d5e3a0"
 dependencies = [
  "cpu-time",
  "executor-core",
@@ -6615,7 +6615,7 @@ dependencies = [
 [[package]]
 name = "waterui-capture"
 version = "0.5.1"
-source = "git+https://github.com/water-rs/waterui?branch=refactor%2F5392-encapsulate-parley#02e3dd798123b01cd3c14271e33fdc47acb4a425"
+source = "git+https://github.com/water-rs/waterui?branch=main#f25890c24454865f71e77c01aecefa77c4d5e3a0"
 dependencies = [
  "nami",
  "thiserror 2.0.21",
@@ -6625,7 +6625,7 @@ dependencies = [
 [[package]]
 name = "waterui-color"
 version = "0.5.1"
-source = "git+https://github.com/water-rs/waterui?branch=refactor%2F5392-encapsulate-parley#02e3dd798123b01cd3c14271e33fdc47acb4a425"
+source = "git+https://github.com/water-rs/waterui?branch=main#f25890c24454865f71e77c01aecefa77c4d5e3a0"
 dependencies = [
  "cherenkov-record",
  "color",
@@ -6640,7 +6640,7 @@ dependencies = [
 [[package]]
 name = "waterui-contract"
 version = "0.5.1"
-source = "git+https://github.com/water-rs/waterui?branch=refactor%2F5392-encapsulate-parley#02e3dd798123b01cd3c14271e33fdc47acb4a425"
+source = "git+https://github.com/water-rs/waterui?branch=main#f25890c24454865f71e77c01aecefa77c4d5e3a0"
 dependencies = [
  "tracing",
 ]
@@ -6648,7 +6648,7 @@ dependencies = [
 [[package]]
 name = "waterui-controls"
 version = "0.5.1"
-source = "git+https://github.com/water-rs/waterui?branch=refactor%2F5392-encapsulate-parley#02e3dd798123b01cd3c14271e33fdc47acb4a425"
+source = "git+https://github.com/water-rs/waterui?branch=main#f25890c24454865f71e77c01aecefa77c4d5e3a0"
 dependencies = [
  "executor-core",
  "nami",
@@ -6675,7 +6675,7 @@ dependencies = [
 [[package]]
 name = "waterui-core"
 version = "0.5.1"
-source = "git+https://github.com/water-rs/waterui?branch=refactor%2F5392-encapsulate-parley#02e3dd798123b01cd3c14271e33fdc47acb4a425"
+source = "git+https://github.com/water-rs/waterui?branch=main#f25890c24454865f71e77c01aecefa77c4d5e3a0"
 dependencies = [
  "anyhow",
  "nami",
@@ -6691,12 +6691,12 @@ dependencies = [
 [[package]]
 name = "waterui-easing"
 version = "0.5.1"
-source = "git+https://github.com/water-rs/waterui?branch=refactor%2F5392-encapsulate-parley#02e3dd798123b01cd3c14271e33fdc47acb4a425"
+source = "git+https://github.com/water-rs/waterui?branch=main#f25890c24454865f71e77c01aecefa77c4d5e3a0"
 
 [[package]]
 name = "waterui-form"
 version = "0.5.1"
-source = "git+https://github.com/water-rs/waterui?branch=refactor%2F5392-encapsulate-parley#02e3dd798123b01cd3c14271e33fdc47acb4a425"
+source = "git+https://github.com/water-rs/waterui?branch=main#f25890c24454865f71e77c01aecefa77c4d5e3a0"
 dependencies = [
  "getrandom 0.4.3",
  "jiff 1.1.0",
@@ -6720,7 +6720,7 @@ dependencies = [
 [[package]]
 name = "waterui-frame-rate"
 version = "0.5.1"
-source = "git+https://github.com/water-rs/waterui?branch=refactor%2F5392-encapsulate-parley#02e3dd798123b01cd3c14271e33fdc47acb4a425"
+source = "git+https://github.com/water-rs/waterui?branch=main#f25890c24454865f71e77c01aecefa77c4d5e3a0"
 dependencies = [
  "nami",
 ]
@@ -6728,7 +6728,7 @@ dependencies = [
 [[package]]
 name = "waterui-graphics"
 version = "0.5.1"
-source = "git+https://github.com/water-rs/waterui?branch=refactor%2F5392-encapsulate-parley#02e3dd798123b01cd3c14271e33fdc47acb4a425"
+source = "git+https://github.com/water-rs/waterui?branch=main#f25890c24454865f71e77c01aecefa77c4d5e3a0"
 dependencies = [
  "arc-swap",
  "bytemuck",
@@ -6765,7 +6765,7 @@ dependencies = [
 [[package]]
 name = "waterui-icon"
 version = "0.5.1"
-source = "git+https://github.com/water-rs/waterui?branch=refactor%2F5392-encapsulate-parley#02e3dd798123b01cd3c14271e33fdc47acb4a425"
+source = "git+https://github.com/water-rs/waterui?branch=main#f25890c24454865f71e77c01aecefa77c4d5e3a0"
 dependencies = [
  "waterui-accessibility",
  "waterui-core",
@@ -6778,7 +6778,7 @@ dependencies = [
 [[package]]
 name = "waterui-interaction"
 version = "0.5.1"
-source = "git+https://github.com/water-rs/waterui?branch=refactor%2F5392-encapsulate-parley#02e3dd798123b01cd3c14271e33fdc47acb4a425"
+source = "git+https://github.com/water-rs/waterui?branch=main#f25890c24454865f71e77c01aecefa77c4d5e3a0"
 dependencies = [
  "bitflags",
  "keyboard-types",
@@ -6794,7 +6794,7 @@ dependencies = [
 [[package]]
 name = "waterui-internal"
 version = "0.5.1"
-source = "git+https://github.com/water-rs/waterui?branch=refactor%2F5392-encapsulate-parley#02e3dd798123b01cd3c14271e33fdc47acb4a425"
+source = "git+https://github.com/water-rs/waterui?branch=main#f25890c24454865f71e77c01aecefa77c4d5e3a0"
 dependencies = [
  "nami",
  "suiteki",
@@ -6828,7 +6828,7 @@ dependencies = [
 [[package]]
 name = "waterui-layout"
 version = "0.5.1"
-source = "git+https://github.com/water-rs/waterui?branch=refactor%2F5392-encapsulate-parley#02e3dd798123b01cd3c14271e33fdc47acb4a425"
+source = "git+https://github.com/water-rs/waterui?branch=main#f25890c24454865f71e77c01aecefa77c4d5e3a0"
 dependencies = [
  "nami",
  "num-traits",
@@ -6842,7 +6842,7 @@ dependencies = [
 [[package]]
 name = "waterui-locale"
 version = "0.5.1"
-source = "git+https://github.com/water-rs/waterui?branch=refactor%2F5392-encapsulate-parley#02e3dd798123b01cd3c14271e33fdc47acb4a425"
+source = "git+https://github.com/water-rs/waterui?branch=main#f25890c24454865f71e77c01aecefa77c4d5e3a0"
 dependencies = [
  "fixed_decimal",
  "iana-time-zone",
@@ -6868,7 +6868,7 @@ dependencies = [
 [[package]]
 name = "waterui-locale-parser"
 version = "0.5.1"
-source = "git+https://github.com/water-rs/waterui?branch=refactor%2F5392-encapsulate-parley#02e3dd798123b01cd3c14271e33fdc47acb4a425"
+source = "git+https://github.com/water-rs/waterui?branch=main#f25890c24454865f71e77c01aecefa77c4d5e3a0"
 dependencies = [
  "toml",
 ]
@@ -6876,7 +6876,7 @@ dependencies = [
 [[package]]
 name = "waterui-macros"
 version = "0.5.1"
-source = "git+https://github.com/water-rs/waterui?branch=refactor%2F5392-encapsulate-parley#02e3dd798123b01cd3c14271e33fdc47acb4a425"
+source = "git+https://github.com/water-rs/waterui?branch=main#f25890c24454865f71e77c01aecefa77c4d5e3a0"
 dependencies = [
  "cherenkov-record",
  "heck",
@@ -6892,7 +6892,7 @@ dependencies = [
 [[package]]
 name = "waterui-map"
 version = "0.5.1"
-source = "git+https://github.com/water-rs/waterui?branch=refactor%2F5392-encapsulate-parley#02e3dd798123b01cd3c14271e33fdc47acb4a425"
+source = "git+https://github.com/water-rs/waterui?branch=main#f25890c24454865f71e77c01aecefa77c4d5e3a0"
 dependencies = [
  "nami",
  "suiteki",
@@ -6951,12 +6951,12 @@ dependencies = [
 [[package]]
 name = "waterui-meta"
 version = "0.5.1"
-source = "git+https://github.com/water-rs/waterui?branch=refactor%2F5392-encapsulate-parley#02e3dd798123b01cd3c14271e33fdc47acb4a425"
+source = "git+https://github.com/water-rs/waterui?branch=main#f25890c24454865f71e77c01aecefa77c4d5e3a0"
 
 [[package]]
 name = "waterui-navigation"
 version = "0.5.1"
-source = "git+https://github.com/water-rs/waterui?branch=refactor%2F5392-encapsulate-parley#02e3dd798123b01cd3c14271e33fdc47acb4a425"
+source = "git+https://github.com/water-rs/waterui?branch=main#f25890c24454865f71e77c01aecefa77c4d5e3a0"
 dependencies = [
  "nami",
  "waterui-controls",
@@ -6973,7 +6973,7 @@ dependencies = [
 [[package]]
 name = "waterui-preview-protocol"
 version = "0.5.1"
-source = "git+https://github.com/water-rs/waterui?branch=refactor%2F5392-encapsulate-parley#02e3dd798123b01cd3c14271e33fdc47acb4a425"
+source = "git+https://github.com/water-rs/waterui?branch=main#f25890c24454865f71e77c01aecefa77c4d5e3a0"
 dependencies = [
  "half",
  "png",
@@ -6985,7 +6985,7 @@ dependencies = [
 [[package]]
 name = "waterui-resources"
 version = "0.5.1"
-source = "git+https://github.com/water-rs/waterui?branch=refactor%2F5392-encapsulate-parley#02e3dd798123b01cd3c14271e33fdc47acb4a425"
+source = "git+https://github.com/water-rs/waterui?branch=main#f25890c24454865f71e77c01aecefa77c4d5e3a0"
 dependencies = [
  "waterui-core",
 ]
@@ -6993,7 +6993,7 @@ dependencies = [
 [[package]]
 name = "waterui-shape"
 version = "0.5.1"
-source = "git+https://github.com/water-rs/waterui?branch=refactor%2F5392-encapsulate-parley#02e3dd798123b01cd3c14271e33fdc47acb4a425"
+source = "git+https://github.com/water-rs/waterui?branch=main#f25890c24454865f71e77c01aecefa77c4d5e3a0"
 dependencies = [
  "nami",
  "waterui-animation",
@@ -7006,7 +7006,7 @@ dependencies = [
 [[package]]
 name = "waterui-signal"
 version = "0.5.1"
-source = "git+https://github.com/water-rs/waterui?branch=refactor%2F5392-encapsulate-parley#02e3dd798123b01cd3c14271e33fdc47acb4a425"
+source = "git+https://github.com/water-rs/waterui?branch=main#f25890c24454865f71e77c01aecefa77c4d5e3a0"
 dependencies = [
  "nami",
  "num-traits",
@@ -7015,7 +7015,7 @@ dependencies = [
 [[package]]
 name = "waterui-structural-transition"
 version = "0.5.1"
-source = "git+https://github.com/water-rs/waterui?branch=refactor%2F5392-encapsulate-parley#02e3dd798123b01cd3c14271e33fdc47acb4a425"
+source = "git+https://github.com/water-rs/waterui?branch=main#f25890c24454865f71e77c01aecefa77c4d5e3a0"
 dependencies = [
  "waterui-animation",
  "waterui-core",
@@ -7038,7 +7038,7 @@ dependencies = [
 [[package]]
 name = "waterui-testing"
 version = "0.5.1"
-source = "git+https://github.com/water-rs/waterui?branch=refactor%2F5392-encapsulate-parley#02e3dd798123b01cd3c14271e33fdc47acb4a425"
+source = "git+https://github.com/water-rs/waterui?branch=main#f25890c24454865f71e77c01aecefa77c4d5e3a0"
 dependencies = [
  "accesskit",
  "cargo_metadata",
@@ -7061,7 +7061,7 @@ dependencies = [
 [[package]]
 name = "waterui-text"
 version = "0.5.1"
-source = "git+https://github.com/water-rs/waterui?branch=refactor%2F5392-encapsulate-parley#02e3dd798123b01cd3c14271e33fdc47acb4a425"
+source = "git+https://github.com/water-rs/waterui?branch=main#f25890c24454865f71e77c01aecefa77c4d5e3a0"
 dependencies = [
  "nami",
  "parley",
@@ -7081,7 +7081,7 @@ dependencies = [
 [[package]]
 name = "waterui-url"
 version = "0.5.1"
-source = "git+https://github.com/water-rs/waterui?branch=refactor%2F5392-encapsulate-parley#02e3dd798123b01cd3c14271e33fdc47acb4a425"
+source = "git+https://github.com/water-rs/waterui?branch=main#f25890c24454865f71e77c01aecefa77c4d5e3a0"
 dependencies = [
  "base64",
  "nami-core",
@@ -7092,7 +7092,7 @@ dependencies = [
 [[package]]
 name = "waterui-watcher-set"
 version = "0.5.1"
-source = "git+https://github.com/water-rs/waterui?branch=refactor%2F5392-encapsulate-parley#02e3dd798123b01cd3c14271e33fdc47acb4a425"
+source = "git+https://github.com/water-rs/waterui?branch=main#f25890c24454865f71e77c01aecefa77c4d5e3a0"
 
 [[package]]
 name = "wayland-backend"
@@ -8305,7 +8305,7 @@ source = "git+https://github.com/water-rs/waterkit?branch=main#3052847e4c8dbb45f
 [[patch.unused]]
 name = "waterui-dylib"
 version = "0.5.1"
-source = "git+https://github.com/water-rs/waterui?branch=refactor%2F5392-encapsulate-parley#02e3dd798123b01cd3c14271e33fdc47acb4a425"
+source = "git+https://github.com/water-rs/waterui?branch=main#f25890c24454865f71e77c01aecefa77c4d5e3a0"
 
 [[patch.unused]]
 name = "waterui-image"
@@ -8315,22 +8315,22 @@ source = "git+https://github.com/water-rs/image?branch=main#1e5f579240911048b829
 [[patch.unused]]
 name = "waterui-inspector-protocol"
 version = "0.5.1"
-source = "git+https://github.com/water-rs/waterui?branch=refactor%2F5392-encapsulate-parley#02e3dd798123b01cd3c14271e33fdc47acb4a425"
+source = "git+https://github.com/water-rs/waterui?branch=main#f25890c24454865f71e77c01aecefa77c4d5e3a0"
 
 [[patch.unused]]
 name = "waterui-media"
 version = "0.5.1"
-source = "git+https://github.com/water-rs/waterui?branch=refactor%2F5392-encapsulate-parley#02e3dd798123b01cd3c14271e33fdc47acb4a425"
+source = "git+https://github.com/water-rs/waterui?branch=main#f25890c24454865f71e77c01aecefa77c4d5e3a0"
 
 [[patch.unused]]
 name = "waterui-video"
 version = "0.5.1"
-source = "git+https://github.com/water-rs/waterui?branch=refactor%2F5392-encapsulate-parley#02e3dd798123b01cd3c14271e33fdc47acb4a425"
+source = "git+https://github.com/water-rs/waterui?branch=main#f25890c24454865f71e77c01aecefa77c4d5e3a0"
 
 [[patch.unused]]
 name = "waterui-webview"
 version = "0.5.1"
-source = "git+https://github.com/water-rs/waterui?branch=refactor%2F5392-encapsulate-parley#02e3dd798123b01cd3c14271e33fdc47acb4a425"
+source = "git+https://github.com/water-rs/waterui?branch=main#f25890c24454865f71e77c01aecefa77c4d5e3a0"
 
 [[patch.unused]]
 name = "wgpu-core-deps-emscripten"
