@@ -25,7 +25,6 @@ use kurbo::{Affine, BezPath, Circle, PathEl, Point, Rect, Shape as _, Stroke};
 use lru::LruCache;
 use maplibre_expr::{EvaluationContext, Value, evaluate};
 use nami::{Binding, Computed, Signal, SignalExt as _, binding, watcher::BoxWatcherGuard};
-use parley::{LayoutContext, PositionedLayoutItem, StyleProperty};
 #[cfg(not(target_arch = "wasm32"))]
 use rayon::prelude::*;
 use waterui_animation::animation::Animation;
@@ -37,7 +36,8 @@ use waterui_graphics::{
 use waterui_map::{
     Coordinate, Location, MapConfig, MapStatus, MapVisibility, Region, ResolvedAnnotation,
 };
-use waterui_text::FontCollection;
+use waterui_text::font::{FontWeight, ResolvedFont};
+use waterui_text::{FontCollection, FontFace, ShapedGlyph};
 
 use crate::{
     MapGestureController, MapGpu, MapLoadError,
@@ -308,7 +308,7 @@ impl std::fmt::Debug for TilePicture {
 /// A shaped run's camera-independent payload: the font the frame that emits
 /// it must still register, plus its glyph ids and positions in text space.
 struct LabelRun {
-    font: parley::FontData,
+    font: FontFace,
     font_size: f32,
     coords: Arc<[i16]>,
     glyphs: Arc<[Glyph]>,
@@ -580,7 +580,7 @@ impl<D> ReplayDraw for D where
 }
 
 /// Dedup key for a font: the font collection's blob id plus the face index.
-type FontKey = (u64, u32);
+type FontKey = (usize, u32);
 
 /// Dedup key for an image: the pixel buffer's allocation identity and extents.
 type ImageKey = (usize, u32, u32);
@@ -628,8 +628,9 @@ struct Registrations {
 
 impl Registrations {
     /// The `FontId` for `font`, registering it with `resources` on first use.
-    fn font(&mut self, font: &parley::FontData, resources: &dyn Resources) -> Option<FontId> {
-        let key = (font.data.id(), font.index);
+    fn font(&mut self, font: &FontFace, resources: &dyn Resources) -> Option<FontId> {
+        let bytes = font.bytes();
+        let key = (bytes.id(), font.index());
         if let Some(handle) = self.fonts.get(&key) {
             self.used_fonts.insert(key);
             return Some(handle.id());
@@ -638,8 +639,8 @@ impl Registrations {
             return None;
         }
         let source = FontSource {
-            data: Arc::<[u8]>::from(font.data.data()),
-            index: font.index,
+            data: Arc::<[u8]>::from(bytes.as_ref()),
+            index: font.index(),
         };
         match resources.font(source) {
             Ok(handle) => {
@@ -2110,15 +2111,13 @@ impl<B: Backend> Retained<B> {
 
 struct MapPainter {
     fonts: FontCollection,
-    layouts: LayoutContext<[u8; 4]>,
     occupied_labels: Vec<Rect>,
 }
 
 impl MapPainter {
-    fn new(fonts: FontCollection) -> Self {
+    const fn new(fonts: FontCollection) -> Self {
         Self {
             fonts,
-            layouts: LayoutContext::new(),
             occupied_labels: Vec::new(),
         }
     }
@@ -2711,7 +2710,7 @@ impl MapPainter {
     /// units and shape the glyph runs. The result caches in the tile cache
     /// and a frame only calls [`Self::emit_label`] on it.
     fn shape_label(
-        &mut self,
+        &self,
         layer: &StyleLayer,
         camera: Camera,
         feature: &TileFeature,
@@ -2740,36 +2739,20 @@ impl MapPainter {
             property_string(layer, "text-anchor", &context).unwrap_or_else(|| "center".into());
         let offset = property_number_pair(layer, "text-offset", &context).unwrap_or((0.0, 0.0));
 
-        let layouts = &mut self.layouts;
-        let mut layout = self.fonts.with_parley(|fonts| {
-            let mut builder = layouts.ranged_builder(fonts, &text, 1.0, true);
-            builder.push_default(StyleProperty::FontSize(size));
-            builder.push_default(StyleProperty::FontFamily(
-                parley::style::GenericFamily::SansSerif.into(),
-            ));
-            builder.build(&text)
-        });
-        layout.break_all_lines(None);
-        let (width, height) = (f64::from(layout.width()), f64::from(layout.height()));
-        let mut runs = Vec::new();
-        for line in layout.lines() {
-            for item in line.items() {
-                let PositionedLayoutItem::GlyphRun(glyph_run) = item else {
-                    continue;
-                };
-                let run = glyph_run.run();
-                runs.push(LabelRun {
-                    font: run.font().clone(),
-                    font_size: run.font_size(),
-                    coords: run
-                        .normalized_coords()
-                        .iter()
-                        .map(|coord| coord.to_bits())
-                        .collect(),
-                    glyphs: glyphs(&glyph_run),
-                });
-            }
-        }
+        let shaped = self
+            .fonts
+            .shape(&text, &ResolvedFont::new(size, FontWeight::Normal), None);
+        let (width, height) = (f64::from(shaped.width()), f64::from(shaped.height()));
+        let runs: Vec<LabelRun> = shaped
+            .into_runs()
+            .into_iter()
+            .map(|run| LabelRun {
+                font: run.font().clone(),
+                font_size: run.font_size(),
+                coords: Arc::clone(run.coords()),
+                glyphs: glyphs(run.glyphs()),
+            })
+            .collect();
         if runs.is_empty() {
             return None;
         }
@@ -2899,18 +2882,11 @@ impl MapPainter {
         registrations: &mut Registrations,
         resources: &dyn Resources,
     ) {
-        let layouts = &mut self.layouts;
-        let mut layout = self.fonts.with_parley(|fonts| {
-            let mut builder = layouts.ranged_builder(fonts, text, 1.0, true);
-            builder.push_default(StyleProperty::FontSize(size));
-            builder.push_default(StyleProperty::FontFamily(
-                parley::style::GenericFamily::SansSerif.into(),
-            ));
-            builder.build(text)
-        });
-        layout.break_all_lines(None);
-        let width = f64::from(layout.width());
-        let height = f64::from(layout.height());
+        let shaped = self
+            .fonts
+            .shape(text, &ResolvedFont::new(size, FontWeight::Normal), None);
+        let width = f64::from(shaped.width());
+        let height = f64::from(shaped.height());
         let origin = label_origin(anchor, offset, width, height, text_anchor);
         let rotated_width = f64::mul_add(height, angle.sin().abs(), width * angle.cos().abs());
         let rotated_height = f64::mul_add(height, angle.cos().abs(), width * angle.sin().abs());
@@ -2936,41 +2912,30 @@ impl MapPainter {
             * Affine::rotate(angle)
             * Affine::translate((-width * 0.5, -height * 0.5));
         let halo_stroke = Stroke::new(halo_width * 2.0);
-        for line in layout.lines() {
-            for item in line.items() {
-                let PositionedLayoutItem::GlyphRun(glyph_run) = item else {
-                    continue;
-                };
-                let run = glyph_run.run();
-                let Some(font) = registrations.font(run.font(), resources) else {
-                    continue;
-                };
-                let coords: Arc<[i16]> = run
-                    .normalized_coords()
-                    .iter()
-                    .map(|coord| coord.to_bits())
-                    .collect();
-                let run_glyphs = glyphs(&glyph_run);
-                let run_of = |style: GlyphStyle| GlyphRun {
-                    font,
-                    size: run.font_size(),
-                    coords: Arc::clone(&coords),
-                    glyphs: Arc::clone(&run_glyphs),
-                    style,
-                };
-                // The halo is the same run painted underneath as a thick
-                // stroke, so the fill that follows reads against any basemap.
-                let fill_run = run_of(GlyphStyle::Fill);
-                scene.transform(Fixed(transform), |scene| {
-                    if halo_width > 0.0 {
-                        scene.glyphs(
-                            Fixed(run_of(GlyphStyle::Stroke(halo_stroke.clone()))),
-                            Fixed(Paint::from(halo_color)),
-                        );
-                    }
-                    scene.glyphs(Fixed(fill_run), Fixed(Paint::from(color)));
-                });
-            }
+        for run in shaped.runs() {
+            let Some(font) = registrations.font(run.font(), resources) else {
+                continue;
+            };
+            let run_glyphs = glyphs(run.glyphs());
+            let run_of = |style: GlyphStyle| GlyphRun {
+                font,
+                size: run.font_size(),
+                coords: Arc::clone(run.coords()),
+                glyphs: Arc::clone(&run_glyphs),
+                style,
+            };
+            // The halo is the same run painted underneath as a thick
+            // stroke, so the fill that follows reads against any basemap.
+            let fill_run = run_of(GlyphStyle::Fill);
+            scene.transform(Fixed(transform), |scene| {
+                if halo_width > 0.0 {
+                    scene.glyphs(
+                        Fixed(run_of(GlyphStyle::Stroke(halo_stroke.clone()))),
+                        Fixed(Paint::from(halo_color)),
+                    );
+                }
+                scene.glyphs(Fixed(fill_run), Fixed(Paint::from(color)));
+            });
         }
     }
 
@@ -3053,21 +3018,14 @@ impl MapPainter {
     }
 }
 
-fn glyphs(glyph_run: &parley::GlyphRun<'_, [u8; 4]>) -> Arc<[Glyph]> {
-    let mut run_x = glyph_run.offset();
-    let run_y = glyph_run.baseline();
-    glyph_run
-        .glyphs()
-        .map(|glyph| {
-            let x = run_x + glyph.x;
-            let y = run_y - glyph.y;
-            run_x += glyph.advance;
-            Glyph {
-                id: glyph.id,
-                x,
-                y,
-                transform: None,
-            }
+fn glyphs(glyphs: &[ShapedGlyph]) -> Arc<[Glyph]> {
+    glyphs
+        .iter()
+        .map(|glyph| Glyph {
+            id: glyph.id,
+            x: glyph.x,
+            y: glyph.y,
+            transform: None,
         })
         .collect()
 }
@@ -4417,13 +4375,7 @@ mod tests {
     }
 
     fn faceless_fonts() -> FontCollection {
-        FontCollection::from_parley(parley::FontContext {
-            collection: parley::fontique::Collection::new(parley::fontique::CollectionOptions {
-                system_fonts: false,
-                ..parley::fontique::CollectionOptions::default()
-            }),
-            source_cache: parley::fontique::SourceCache::default(),
-        })
+        FontCollection::empty()
     }
 
     #[test]
@@ -5302,7 +5254,7 @@ mod tests {
         let tile = crate::visual_fixture::tile(TileId { z: 12, x: 1, y: 1 });
         let feature = &tile.layers["place"].features[0];
 
-        let mut empty_painter = MapPainter::new(faceless_fonts());
+        let empty_painter = MapPainter::new(faceless_fonts());
         assert!(
             empty_painter
                 .shape_label(symbol_layer, camera, feature)
@@ -5310,7 +5262,7 @@ mod tests {
             "a faceless FontCollection must yield no glyph runs"
         );
 
-        let mut system_painter = MapPainter::new(FontCollection::system());
+        let system_painter = MapPainter::new(FontCollection::system());
         assert!(
             system_painter
                 .shape_label(symbol_layer, camera, feature)
