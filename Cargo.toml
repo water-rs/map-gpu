@@ -52,7 +52,7 @@ kurbo = "0.13"
 lru = "0.19"
 maplibre-expr = "0.3.2"
 mvt-reader = "2.4.0"
-nami = "0.13"
+nami = "0.14"
 native-executor = "0.8.0"
 rustc-hash = "2"
 serde = { version = "1.0", default-features = false, features = ["derive", "alloc"] }
@@ -118,9 +118,6 @@ ignored = ["getrandom"]
 [patch.crates-io]
 # Hydrolysis's `map-gpu` realization is this crate.
 waterui-map-gpu = { path = "." }
-nami = { git = "https://github.com/water-rs/nami", branch = "main" }
-nami-core = { git = "https://github.com/water-rs/nami", branch = "main" }
-nami-derive = { git = "https://github.com/water-rs/nami", branch = "main" }
 waterui = { git = "https://github.com/water-rs/waterui", branch = "main" }
 waterui-assets = { git = "https://github.com/water-rs/waterui", branch = "main" }
 waterui-assets-core = { git = "https://github.com/water-rs/waterui", branch = "main" }
