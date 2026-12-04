@@ -242,10 +242,21 @@ fn tile_bytes(byte_len: usize) -> u64 {
     u64::try_from(byte_len).unwrap_or(u64::MAX)
 }
 
-/// Identifies layer-granular content derived from one tile — a recorded
-/// picture or a shaded terrain image — by style fingerprint, source, tile
-/// and layer. The fingerprint pins the content so a style change never
-/// replays what another document produced.
+/// Identifies a composite picture derived from one vector tile across a
+/// contiguous run of active batched style layers (`Fill`, `FillExtrusion`,
+/// `Line`, `Circle`) sharing one source.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct TileRunKey {
+    fingerprint: u64,
+    source: String,
+    tile: TileId,
+    layers: Box<[usize]>,
+}
+
+/// Identifies layer-granular content derived from one tile — such as a shaded
+/// terrain image — by style fingerprint, source, tile and layer. The
+/// fingerprint pins the content so a style change never replays what another
+/// document produced.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct TilePictureKey {
     fingerprint: u64,
@@ -272,6 +283,12 @@ trait TileLocator {
     fn tile_locator(&self) -> (String, TileId);
 }
 
+impl TileLocator for TileRunKey {
+    fn tile_locator(&self) -> (String, TileId) {
+        (self.source.clone(), self.tile)
+    }
+}
+
 impl TileLocator for TilePictureKey {
     fn tile_locator(&self) -> (String, TileId) {
         (self.source.clone(), self.tile)
@@ -284,8 +301,8 @@ impl TileLocator for TileFeatureKey {
     }
 }
 
-/// One style layer of one vector tile, recorded in the tile's
-/// `TILE_SIZE`-square local space.
+/// One contiguous run of batched style layers for one vector tile, recorded in
+/// the tile's `TILE_SIZE`-square local space and clipped to the tile boundary.
 ///
 /// `max_path_elements` is the largest single batched path in the picture —
 /// the number the per-tile batching bound is checked against.
@@ -293,6 +310,7 @@ struct TilePicture {
     picture: Picture,
     byte_len: u64,
     max_path_elements: usize,
+    empty: bool,
 }
 
 impl std::fmt::Debug for TilePicture {
@@ -466,7 +484,7 @@ struct TileCache {
     vector: TileMap<VectorTile>,
     raster: TileMap<RasterTile>,
     dem: TileMap<DemTile>,
-    pictures: DerivedCache<TilePictureKey, TilePicture>,
+    pictures: DerivedCache<TileRunKey, TilePicture>,
     labels: DerivedCache<TileFeatureKey, Option<CachedLabel>>,
     images: DerivedCache<TilePictureKey, Arc<[u8]>>,
     maximum_bytes: u64,
@@ -856,23 +874,62 @@ impl std::fmt::Debug for RecordedLayer {
     }
 }
 
-/// Where one style layer's commands live in the installed recording.
+/// One paint-order unit in the installed recording: either a single style
+/// layer or a maximal contiguous run of batched vector layers (`Fill`,
+/// `FillExtrusion`, `Line`, `Circle`) sharing one vector source.
+enum LayerGroup {
+    Single(usize),
+    VectorRun {
+        source: String,
+        layers: std::ops::Range<usize>,
+    },
+}
+
+/// Where one layer group's commands live in the installed recording.
 struct LayerSlot {
-    /// The layer's index in the style.
-    index: usize,
+    group: LayerGroup,
     region: RecordRegion,
 }
 
+fn batched_vector_source(layer: &StyleLayer) -> Option<&str> {
+    matches!(
+        layer.kind,
+        LayerKind::Fill | LayerKind::FillExtrusion | LayerKind::Line | LayerKind::Circle
+    )
+    .then(|| layer.source.as_deref())
+    .flatten()
+}
+
+/// Groups maximal contiguous runs of batched vector layers sharing one source
+/// so each tile composites its stacked vector layers into one clipped picture
+/// while preserving exact style paint order (water-rs/map-gpu#108).
+fn layer_groups(layers: &[StyleLayer]) -> Vec<LayerGroup> {
+    let mut groups = Vec::new();
+    let mut index = 0;
+    while index < layers.len() {
+        if let Some(source) = batched_vector_source(&layers[index]) {
+            let mut end = index + 1;
+            while end < layers.len() && batched_vector_source(&layers[end]) == Some(source) {
+                end += 1;
+            }
+            groups.push(LayerGroup::VectorRun {
+                source: source.to_owned(),
+                layers: index..end,
+            });
+            index = end;
+        } else {
+            groups.push(LayerGroup::Single(index));
+            index += 1;
+        }
+    }
+    groups
+}
+
 impl PreparedMap {
-    /// Records every style layer, in paint order, each into a region of its
-    /// own, so a layer can record again without disturbing the others.
-    ///
-    /// Vector tile content replays from the shared tile-picture cache — one
-    /// [`Picture`] per (source tile, style layer) recorded in tile-local
-    /// space and placed by a transform that follows `live`, the camera. The
-    /// same holds for `raster` and `hillshade` tiles and for `heatmap`, which
-    /// replays the picture recorded for `self.camera`. Symbol labels replay
-    /// their cached glyph runs after collision placement.
+    /// Records every style layer, in paint order, grouping maximal contiguous
+    /// runs of batched vector layers on the same source into one region and
+    /// one clipped [`Picture`] per tile, so stacked vector layers share one
+    /// retained tile texture in the engine's picture cache.
     fn record_layers(
         &mut self,
         recorder: &mut Recorder,
@@ -881,16 +938,52 @@ impl PreparedMap {
     ) -> Vec<LayerSlot> {
         let camera = live.snapshot();
         self.painter.occupied_labels.clear();
-        let slots = (0..self.style.layers.len())
-            .map(|index| LayerSlot {
-                index,
-                region: recorder.region(|recorder| {
-                    self.record_layer(recorder, index, camera, live, resources);
-                }),
+        let groups = layer_groups(&self.style.layers);
+        let slots = groups
+            .into_iter()
+            .map(|group| {
+                let region = recorder.region(|recorder| {
+                    self.record_group(recorder, &group, camera, live, resources);
+                });
+                LayerSlot { group, region }
             })
             .collect();
         self.label_registrations.end_frame();
         slots
+    }
+
+    /// Records one [`LayerGroup`] as it reads at `camera`'s zoom.
+    fn record_group(
+        &mut self,
+        recorder: &mut Recorder,
+        group: &LayerGroup,
+        camera: Camera,
+        live: &Binding<Camera>,
+        resources: &dyn Resources,
+    ) {
+        match group {
+            LayerGroup::Single(index) => {
+                self.record_layer(recorder, *index, camera, live, resources);
+            }
+            LayerGroup::VectorRun { source, layers } => {
+                let Self {
+                    style,
+                    tiles,
+                    cache,
+                    ..
+                } = self;
+                MapPainter::paint_tile_run(
+                    recorder,
+                    style,
+                    source,
+                    layers.clone(),
+                    camera,
+                    live,
+                    tiles,
+                    &mut cache.borrow_mut(),
+                );
+            }
+        }
     }
 
     /// Records style layer `index` as it reads at `camera`'s zoom.
@@ -968,13 +1061,21 @@ impl PreparedMap {
         let camera = live.snapshot();
         self.painter.occupied_labels.clear();
         for slot in slots {
-            let switched = self.layer_active(slot.index, previous.zoom)
-                != self.layer_active(slot.index, camera.zoom);
-            let zoomed = (previous.zoom - camera.zoom).abs() > f64::EPSILON
-                && self.layer_reads_zoom(slot.index);
-            if switched || zoomed || self.layer_places_labels(slot.index) {
+            let needs_record = match &slot.group {
+                LayerGroup::Single(index) => {
+                    let switched = self.layer_active(*index, previous.zoom)
+                        != self.layer_active(*index, camera.zoom);
+                    let zoomed = (previous.zoom - camera.zoom).abs() > f64::EPSILON
+                        && self.layer_reads_zoom(*index);
+                    switched || zoomed || self.layer_places_labels(*index)
+                }
+                LayerGroup::VectorRun { layers, .. } => layers.clone().any(|index| {
+                    self.layer_active(index, previous.zoom) != self.layer_active(index, camera.zoom)
+                }),
+            };
+            if needs_record {
                 slot.region.record(|recorder| {
-                    self.record_layer(recorder, slot.index, camera, live, resources);
+                    self.record_group(recorder, &slot.group, camera, live, resources);
                 });
             }
         }
@@ -2164,11 +2265,15 @@ impl MapPainter {
         match layer.kind {
             LayerKind::Background => Self::paint_background(scene, layer, camera),
             LayerKind::Fill | LayerKind::FillExtrusion | LayerKind::Line | LayerKind::Circle => {
-                Self::paint_tile_layer(
+                let source_name = layer
+                    .source
+                    .as_deref()
+                    .unwrap_or_else(|| panic!("layer {} requires a vector source", layer.id));
+                Self::paint_tile_run(
                     scene,
-                    style.fingerprint,
-                    index,
-                    layer,
+                    style,
+                    source_name,
+                    index..index + 1,
                     camera,
                     live,
                     tiles,
@@ -2242,47 +2347,49 @@ impl MapPainter {
         }
     }
 
-    /// Replays one vector style layer tile by tile, recording each tile's
-    /// picture on first use.
-    fn paint_tile_layer(
+    /// Replays a contiguous run of batched vector style layers sharing
+    /// `source_name` tile by tile, compositing each tile's active layers into
+    /// one clipped [`Picture`] on first use (water-rs/map-gpu#108).
+    #[expect(clippy::too_many_arguments, reason = "explicit render state")]
+    fn paint_tile_run(
         scene: &mut Recorder,
-        fingerprint: u64,
-        index: usize,
-        layer: &StyleLayer,
+        style: &MapStyle,
+        source_name: &str,
+        layers: std::ops::Range<usize>,
         camera: Camera,
         live: &Binding<Camera>,
         tiles: &SourceTiles,
         cache: &mut TileCache,
     ) {
-        let source_name = layer
-            .source
-            .as_ref()
-            .unwrap_or_else(|| panic!("layer {} requires a vector source", layer.id));
-        let source_layer = layer
-            .source_layer
-            .as_ref()
-            .unwrap_or_else(|| panic!("layer {} requires source-layer", layer.id));
+        let active: Box<[usize]> = layers
+            .filter(|&index| style.layers[index].active(camera.zoom))
+            .collect();
+        if active.is_empty() {
+            return;
+        }
         let source_tiles = tiles
             .vector
             .get(source_name)
             .unwrap_or_else(|| panic!("vector source {source_name} was not prepared"));
         for tile in source_tiles {
-            let key = TilePictureKey {
-                fingerprint,
-                source: source_name.clone(),
+            let key = TileRunKey {
+                fingerprint: style.fingerprint,
+                source: source_name.to_owned(),
                 tile: tile.id,
-                layer: index,
+                layers: active.clone(),
             };
             let picture = cache.pictures.get_or_insert(
                 &key,
                 |picture| picture.byte_len,
-                || record_tile_layer(layer, camera, tile, source_layer),
+                || record_tile_run(&style.layers, &active, camera, tile),
             );
-            let tile = tile.id;
-            scene.picture(
-                &picture.picture,
-                live.clone().map(move |camera| camera.tile_transform(tile)),
-            );
+            if !picture.empty {
+                let tile = tile.id;
+                scene.picture(
+                    &picture.picture,
+                    live.clone().map(move |camera| camera.tile_transform(tile)),
+                );
+            }
         }
     }
 
@@ -3408,88 +3515,120 @@ impl TileSpace {
 /// The antialiased pixel kept beyond each clip boundary.
 const ANTIALIAS_PIXEL: f64 = 1.0;
 
-/// Records one style layer of one vector tile into a [`TilePicture`].
-///
-/// Property evaluation and simplification run against `camera` — the camera
-/// the picture was first needed at; replay under a moved camera scales the
-/// whole tile, stroke widths included, exactly as the old whole-viewport
-/// picture did. The batching is per tile: a feature never merges into a path
-/// belonging to another tile, so no path grows with the viewport.
-fn record_tile_layer(
+type LayerBatches = (BTreeMap<ColorKey, FillBatch>, BTreeMap<LineKey, LineBatch>);
+
+fn collect_tile_layer_batches(
     layer: &StyleLayer,
     camera: Camera,
     tile: &VectorTile,
-    source_layer: &str,
-) -> TilePicture {
+    matched_features: &mut usize,
+) -> Option<LayerBatches> {
+    let source_layer = layer
+        .source_layer
+        .as_deref()
+        .unwrap_or_else(|| panic!("layer {} requires source-layer", layer.id));
+    let tile_layer = tile.layers.get(source_layer)?;
     let mut fill_batches = BTreeMap::<ColorKey, FillBatch>::new();
     let mut line_batches = BTreeMap::<LineKey, LineBatch>::new();
+    let space = TileSpace::new(camera, tile.id, tile_layer.extent);
+    for feature in &tile_layer.features {
+        let context = EvaluationContext::new()
+            .with_zoom(camera.zoom)
+            .with_feature(feature.style.clone());
+        if !passes_filter(layer, &context) {
+            continue;
+        }
+        *matched_features += 1;
+        match layer.kind {
+            LayerKind::Fill | LayerKind::FillExtrusion => collect_fill(
+                &mut fill_batches,
+                &mut line_batches,
+                layer,
+                &context,
+                &space,
+                &feature.geometry,
+            ),
+            LayerKind::Line => collect_line(
+                &mut line_batches,
+                layer,
+                &context,
+                &space,
+                &feature.geometry,
+            ),
+            LayerKind::Circle => collect_circle(
+                &mut fill_batches,
+                &mut line_batches,
+                layer,
+                &context,
+                &space,
+                &feature.geometry,
+            ),
+            _ => unreachable!("only batched vector kinds record tile pictures"),
+        }
+    }
+    (!fill_batches.is_empty() || !line_batches.is_empty()).then_some((fill_batches, line_batches))
+}
+
+/// Records a contiguous run of active batched vector style layers for one tile
+/// into a single clipped [`TilePicture`] (water-rs/map-gpu#108).
+///
+/// Each style layer keeps its own fill and line batches in exact style paint
+/// order, and the whole tile picture is clipped to `[0, TILE_SIZE]^2` so
+/// adjacent tiles meet without double-blending overlapping buffer geometry.
+fn record_tile_run(
+    style_layers: &[StyleLayer],
+    active: &[usize],
+    camera: Camera,
+    tile: &VectorTile,
+) -> TilePicture {
+    let mut layer_batches: Vec<LayerBatches> = Vec::with_capacity(active.len());
     let (mut matched_features, mut path_elements, mut max_path_elements) =
         (0_usize, 0_usize, 0_usize);
-    if let Some(tile_layer) = tile.layers.get(source_layer) {
-        let space = TileSpace::new(camera, tile.id, tile_layer.extent);
-        for feature in &tile_layer.features {
-            let context = EvaluationContext::new()
-                .with_zoom(camera.zoom)
-                .with_feature(feature.style.clone());
-            if !passes_filter(layer, &context) {
-                continue;
-            }
-            matched_features += 1;
-            match layer.kind {
-                LayerKind::Fill | LayerKind::FillExtrusion => collect_fill(
-                    &mut fill_batches,
-                    &mut line_batches,
-                    layer,
-                    &context,
-                    &space,
-                    &feature.geometry,
-                ),
-                LayerKind::Line => collect_line(
-                    &mut line_batches,
-                    layer,
-                    &context,
-                    &space,
-                    &feature.geometry,
-                ),
-                LayerKind::Circle => collect_circle(
-                    &mut fill_batches,
-                    &mut line_batches,
-                    layer,
-                    &context,
-                    &space,
-                    &feature.geometry,
-                ),
-                _ => unreachable!("only batched vector kinds record tile pictures"),
-            }
+    for &index in active {
+        if let Some(batches) =
+            collect_tile_layer_batches(&style_layers[index], camera, tile, &mut matched_features)
+        {
+            layer_batches.push(batches);
         }
     }
+    let empty = layer_batches.is_empty();
+    let clip = Rect::new(0.0, 0.0, f64::from(TILE_SIZE), f64::from(TILE_SIZE));
     let picture = Picture::record(|scene| {
-        for batch in fill_batches.values() {
-            emit_fill_batch(scene, batch);
+        if empty {
+            return;
         }
-        for batch in line_batches.values() {
-            emit_line_batch(scene, batch);
-        }
+        scene.clip(clip, |scene| {
+            for (fill_batches, line_batches) in &layer_batches {
+                for batch in fill_batches.values() {
+                    emit_fill_batch(scene, batch);
+                }
+                for batch in line_batches.values() {
+                    emit_line_batch(scene, batch);
+                }
+            }
+        });
     });
-    for elements in fill_batches
-        .values()
-        .map(|batch| batch.path.elements().len())
-        .chain(
-            line_batches
-                .values()
-                .map(|batch| batch.path.elements().len()),
-        )
-    {
-        path_elements += elements;
-        max_path_elements = max_path_elements.max(elements);
+    for (fill_batches, line_batches) in &layer_batches {
+        for elements in fill_batches
+            .values()
+            .map(|batch| batch.path.elements().len())
+            .chain(
+                line_batches
+                    .values()
+                    .map(|batch| batch.path.elements().len()),
+            )
+        {
+            path_elements += elements;
+            max_path_elements = max_path_elements.max(elements);
+        }
     }
     tracing::trace!(
-        layer = layer.id,
-        source_layer,
+        layers = active.len(),
         tile = ?tile.id,
         matched_features,
         path_elements,
-        "recorded GPU map tile picture"
+        empty,
+        "recorded composite GPU map tile picture"
     );
     TilePicture {
         picture,
@@ -3499,6 +3638,7 @@ fn record_tile_layer(
             .saturating_mul(size_of::<PathEl>() as u64)
             .saturating_add(512),
         max_path_elements,
+        empty,
     }
 }
 
@@ -4865,9 +5005,10 @@ mod tests {
         ];
         let mut harness = cpu_harness(tiles_a, manhattan_region(0.030, 0.050));
         harness.frame();
-        // 2 tiles × 3 recorded layer kinds (fill, line, circle); symbols
-        // shape into the label cache, never the picture cache.
-        assert_eq!(harness.cache.borrow().pictures.recordings, 6);
+        // 2 tiles × 1 composite run of consecutive batched vector layers
+        // (fill, line, circle); symbols shape into the label cache, never the
+        // picture cache.
+        assert_eq!(harness.cache.borrow().pictures.recordings, 2);
         let after_first = harness.cache.borrow().pictures.recordings;
 
         harness.frame();
@@ -4900,8 +5041,51 @@ mod tests {
         harness.frame();
         assert_eq!(
             harness.cache.borrow().pictures.recordings - after_first,
+            1,
+            "only the new tile's composite picture may record"
+        );
+    }
+
+    #[test]
+    fn composite_tile_pictures_split_runs_and_update_on_zoom_threshold() {
+        let mut style = fixture_style();
+        // Restrict `roads` (index 1) to zoom >= 14.0 while `land` (0) and
+        // `dots` (2) stay active at all zooms.
+        style.layers[1].min_zoom = 14.0;
+        let groups = layer_groups(&style.layers);
+        assert_eq!(
+            groups.len(),
+            2,
+            "three consecutive batched vector layers on one source form one run before Symbol"
+        );
+
+        let region_z13 = manhattan_region(0.060, 0.100);
+        let region_z14 = manhattan_region(0.015, 0.025);
+        let tile = fixture_tile(
+            TileId {
+                z: 13,
+                x: 2_412,
+                y: 3_078,
+            },
             3,
-            "only the new tile's three layer pictures may record"
+        );
+        let engine = Engine::<Raster>::new(RasterConfig::default()).expect("a CPU engine");
+        let mut harness = Harness::new(engine, &style, "basemap", vec![tile], region_z13);
+        harness.frame();
+        assert_eq!(
+            harness.cache.borrow().pictures.recordings,
+            1,
+            "initial zoom records one composite tile picture for active layers"
+        );
+
+        // Zooming across the `roads` min_zoom threshold (13 -> 14) must
+        // re-record the vector run with the updated active layer list.
+        harness.region.set(region_z14);
+        harness.frame();
+        assert_eq!(
+            harness.cache.borrow().pictures.recordings,
+            2,
+            "crossing a layer min_zoom inside a composite run records a new tile picture"
         );
     }
 

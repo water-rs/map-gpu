@@ -83,15 +83,13 @@ pub struct Shared {
     /// Whether the camera is moving and the next frame is wanted.
     animating: AtomicBool,
     /// Whether map state or the Cherenkov surface changed since the last
-    /// browser render began, so a present-only redraw does not loop renders.
-    #[cfg(target_arch = "wasm32")]
+    /// render began, so unrelated host frames do not re-render an idle map.
     dirty: AtomicBool,
 }
 
 impl Shared {
     /// Wakes an idle host for another frame.
     pub(crate) fn wake(&self) {
-        #[cfg(target_arch = "wasm32")]
         self.dirty.store(true, Ordering::Release);
         self.request_present();
     }
@@ -378,13 +376,26 @@ struct Host {
 
 #[cfg(not(target_arch = "wasm32"))]
 impl Host {
-    /// Brings the surface up to date for this frame and renders it.
+    fn needs_render(&self, device: &Arc<Handles>, view: View) -> bool {
+        self.shared.dirty.load(Ordering::Acquire)
+            || self.shared.animating.load(Ordering::Relaxed)
+            || self
+                .drawing
+                .as_ref()
+                .is_none_or(|drawing| !Arc::ptr_eq(&drawing.device, device) || drawing.view != view)
+    }
+
+    /// Brings the surface up to date for this frame and renders it when map
+    /// state, camera motion, device handles, or viewport changed.
     fn drive(&mut self) {
         let Some(device) = self.shared.device.load_full() else {
             return;
         };
         let view = **self.shared.view.load();
         if view.pixels.0 == 0 || view.pixels.1 == 0 {
+            return;
+        }
+        if !self.needs_render(&device, view) {
             return;
         }
         let drawing = match self.drawing.take() {
@@ -399,6 +410,7 @@ impl Host {
             }
         };
         let drawing = self.drawing.insert(drawing);
+        self.shared.dirty.store(false, Ordering::Release);
         let animating = drawing.prepare(&mut self.scene.borrow_mut(), view);
         drawing
             .engine
