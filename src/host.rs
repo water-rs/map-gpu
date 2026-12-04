@@ -412,11 +412,15 @@ impl Host {
         let drawing = self.drawing.insert(drawing);
         self.shared.dirty.store(false, Ordering::Release);
         let animating = drawing.prepare(&mut self.scene.borrow_mut(), view);
-        drawing
+        let next = drawing
             .engine
             .render(FrameTime::now())
             .expect("the map surface must render");
-        drawing.publish(&self.shared, view.pixels, animating);
+        drawing.publish(
+            &self.shared,
+            view.pixels,
+            animating || !matches!(next, cherenkov::Next::Idle),
+        );
     }
 }
 
@@ -523,7 +527,7 @@ impl Host {
                 // `render().await` triggers a follow-up pass.
                 shared.dirty.store(false, Ordering::Release);
                 let animating = current.prepare(&mut scene.borrow_mut(), view);
-                current
+                let next = current
                     .engine
                     .render(FrameTime::now())
                     .await
@@ -531,7 +535,11 @@ impl Host {
                 if weak.strong_count() == 0 {
                     return;
                 }
-                current.publish(&shared, view.pixels, animating);
+                current.publish(
+                    &shared,
+                    view.pixels,
+                    animating || !matches!(next, cherenkov::Next::Idle),
+                );
                 shared.request_present();
                 drawing = Some(current);
             }
@@ -554,11 +562,15 @@ impl Host {
             let rerun = host.shared.dirty.load(Ordering::Acquire)
                 || device_or_view_changed
                 || (host.pending.replace(false) && host.shared.animating.load(Ordering::Relaxed));
-            if !rerun {
-                *host.drawing.borrow_mut() = drawing;
-                host.in_flight.set(false);
-                return;
+            *host.drawing.borrow_mut() = drawing;
+            host.in_flight.set(false);
+            if rerun {
+                // Defer the follow-up render to the next browser animation
+                // frame rather than chaining multiple renders in one microtask
+                // checkpoint.
+                host.shared.request_present();
             }
+            return;
         }
     }
 }

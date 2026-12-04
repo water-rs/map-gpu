@@ -1,6 +1,6 @@
 use std::{
     cell::{Cell, RefCell},
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
     rc::Rc,
     sync::Arc,
 };
@@ -14,8 +14,8 @@ use web_time::Instant;
 
 use cherenkov::{
     Backend, Draw, Engine, Fixed, Font, FontId, FontSource, Glyph, GlyphRun, GlyphStyle, Group,
-    Image, ImageData, Paint, Picture, Recorder, Region as RecordRegion, ResourceError, Rgba8,
-    Sampling, ShapeData, Srgb, Surface, Uploads,
+    Image, ImageData, Layer, Paint, Picture, Recorder, Region as RecordRegion, ResourceError,
+    Rgba8, Sampling, ShapeData, Srgb, Surface, Uploads,
 };
 use executor_core::spawn_local;
 use futures::{StreamExt as _, future::join_all, stream};
@@ -53,7 +53,7 @@ use crate::{
 ///
 /// A source serves exactly one payload kind (validated when the style loads),
 /// so a source name appears in exactly one of these maps.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 struct SourceTiles {
     vector: BTreeMap<String, Vec<Arc<VectorTile>>>,
     raster: BTreeMap<String, Vec<Arc<RasterTile>>>,
@@ -417,6 +417,15 @@ impl<K: Eq + std::hash::Hash + Clone + TileLocator, V> DerivedCache<K, V> {
     }
 
     /// The content for `key`, deriving and byte-charging it on a miss.
+    #[cfg(target_arch = "wasm32")]
+    fn contains(&self, key: &K) -> bool {
+        self.entries.contains(key)
+    }
+
+    fn get(&mut self, key: &K) -> Option<&V> {
+        self.entries.get(key).map(|entry| &entry.value)
+    }
+
     fn get_or_insert(
         &mut self,
         key: &K,
@@ -736,6 +745,19 @@ pub struct PreparedMap {
     /// pictures, shaped labels and shaded images this map replays,
     /// byte-budgeted against decoded tiles.
     cache: Rc<RefCell<TileCache>>,
+    /// Cooperatively pre-placed spatial symbol buckets keyed by style layer
+    /// range `(start, end)`, ready for `Retained` to mount 1 bucket per frame
+    /// without running synchronous placement inside `requestAnimationFrame`.
+    #[cfg(target_arch = "wasm32")]
+    prewarmed_symbols: BTreeMap<(usize, usize), PrewarmedSymbols>,
+}
+
+#[cfg(target_arch = "wasm32")]
+struct PrewarmedSymbols {
+    camera: Camera,
+    bounds: Rect,
+    tiles: HashSet<TileId>,
+    buckets: VecDeque<Vec<PlacedLabel>>,
 }
 
 impl std::fmt::Debug for PreparedMap {
@@ -841,17 +863,260 @@ impl PreparedMap {
                 Ok::<_, MapLoadError>(tiles)
             },
         )?;
+        #[cfg(target_arch = "wasm32")]
+        let (painter, prewarmed_symbols) = {
+            let mut painter = MapPainter::new(fonts);
+            prewarm_vector_run_pictures(&style, camera, &tiles, &cache).await;
+            let prewarmed_symbols =
+                prewarm_symbol_buckets(&mut painter, &style, camera, &tiles, &cache).await;
+            (painter, prewarmed_symbols)
+        };
+        #[cfg(not(target_arch = "wasm32"))]
+        let painter = MapPainter::new(fonts);
         Ok(Self {
             style,
             camera,
             tiles,
-            painter: MapPainter::new(fonts),
+            painter,
             registrations: Registrations::default(),
             label_registrations: Registrations::default(),
             recorded: BTreeMap::new(),
             cache,
+            #[cfg(target_arch = "wasm32")]
+            prewarmed_symbols,
         })
     }
+}
+
+/// Target cooperative main-thread time slice on `wasm32`, leaving wide
+/// headroom below Chrome's 50 ms long-task threshold even when a slice shares
+/// an animation frame with a tile or label-bucket upload.
+#[cfg(target_arch = "wasm32")]
+const WASM_SLICE_BUDGET: core::time::Duration = core::time::Duration::from_millis(6);
+
+/// Yields to the browser macrotask queue (`setTimeout(0)`) so single-threaded
+/// wasm32 tile decode, picture recording, and symbol placement never accumulate
+/// into a long task over Chrome's 50 ms main-thread threshold.
+#[cfg(target_arch = "wasm32")]
+async fn yield_macrotask() {
+    native_executor::sleep(core::time::Duration::ZERO).await;
+}
+
+/// Pre-records uncached [`TilePicture`]s for every active [`LayerGroup::VectorRun`],
+/// yielding to the browser macrotask queue whenever a time slice exceeds
+/// [`WASM_SLICE_BUDGET`].
+#[cfg(target_arch = "wasm32")]
+#[expect(
+    clippy::future_not_send,
+    reason = "pre-warming runs on the single-threaded browser main thread"
+)]
+async fn prewarm_vector_run_pictures(
+    style: &MapStyle,
+    camera: Camera,
+    tiles: &SourceTiles,
+    cache: &Rc<RefCell<TileCache>>,
+) {
+    for group in layer_groups(&style.layers) {
+        let LayerGroup::VectorRun { source, layers } = group else {
+            continue;
+        };
+        let active: Box<[usize]> = layers
+            .filter(|&index| style.layers[index].active(camera.zoom))
+            .collect();
+        if active.is_empty() {
+            continue;
+        }
+        let Some(source_tiles) = tiles.vector.get(&source) else {
+            continue;
+        };
+        let mut ordered: Vec<&Arc<VectorTile>> = source_tiles.iter().collect();
+        ordered.sort_by(|a, b| {
+            tile_center_distance_sq(camera, a.id).total_cmp(&tile_center_distance_sq(camera, b.id))
+        });
+        for tile in ordered {
+            let key = TileRunKey {
+                fingerprint: style.fingerprint,
+                source: source.clone(),
+                tile: tile.id,
+                layers: active.clone(),
+            };
+            if cache.borrow().pictures.contains(&key) {
+                continue;
+            }
+            yield_macrotask().await;
+            let picture = record_tile_run_cooperative(&style.layers, &active, camera, tile).await;
+            let mut cache = cache.borrow_mut();
+            let _ = cache
+                .pictures
+                .get_or_insert(&key, |entry| entry.byte_len, || picture);
+            cache.enforce_budget();
+        }
+    }
+}
+
+/// Cooperatively runs collision placement for a single [`LayerGroup::SymbolRun`]
+/// on `wasm32`, yielding every [`WASM_SLICE_BUDGET`] and returning placed label
+/// buckets ordered closest to `camera`'s viewport center first.
+#[cfg(target_arch = "wasm32")]
+#[expect(
+    clippy::future_not_send,
+    clippy::cast_possible_truncation,
+    reason = "symbol placement runs on the single-threaded browser main thread; bucket indices fit i32"
+)]
+async fn place_symbol_buckets_cooperative(
+    painter: &mut MapPainter,
+    style: &MapStyle,
+    layers: std::ops::Range<usize>,
+    camera: Camera,
+    bounds: Rect,
+    tiles: &SourceTiles,
+    cache: &Rc<RefCell<TileCache>>,
+) -> VecDeque<Vec<PlacedLabel>> {
+    let mut buckets: BTreeMap<(i32, i32), Vec<PlacedLabel>> = BTreeMap::new();
+    let mut slice_start = Instant::now();
+    for index in layers {
+        let layer = &style.layers[index];
+        if !layer.active(camera.zoom) {
+            continue;
+        }
+        let Some(source_name) = layer.source.as_deref() else {
+            continue;
+        };
+        let Some(source_layer) = layer.source_layer.as_deref() else {
+            continue;
+        };
+        let Some(source_tiles) = tiles.vector.get(source_name) else {
+            continue;
+        };
+        for tile in source_tiles {
+            let Some(tile_layer) = tile.layers.get(source_layer) else {
+                continue;
+            };
+            for (feature_index, feature) in tile_layer.features.iter().enumerate() {
+                if feature_index.trailing_zeros() >= 5 && slice_start.elapsed() >= WASM_SLICE_BUDGET
+                {
+                    yield_macrotask().await;
+                    slice_start = Instant::now();
+                }
+                if !feature_visible(
+                    camera,
+                    tile.id,
+                    tile_layer.extent,
+                    &feature.geometry,
+                    bounds,
+                ) {
+                    continue;
+                }
+                let key = TileFeatureKey {
+                    fingerprint: style.fingerprint,
+                    source: source_name.to_owned(),
+                    tile: tile.id,
+                    layer: index,
+                    feature: feature_index,
+                };
+                if !cache.borrow().labels.contains(&key) {
+                    if slice_start.elapsed() >= WASM_SLICE_BUDGET {
+                        yield_macrotask().await;
+                        slice_start = Instant::now();
+                    }
+                    let shaped = painter.shape_label(layer, camera, feature);
+                    let mut cache_guard = cache.borrow_mut();
+                    let _ = cache_guard.labels.get_or_insert(
+                        &key,
+                        |label| label.as_ref().map_or(0, CachedLabel::byte_len),
+                        || shaped,
+                    );
+                    cache_guard.enforce_budget();
+                }
+                let placement = {
+                    let mut cache_guard = cache.borrow_mut();
+                    cache_guard
+                        .labels
+                        .get(&key)
+                        .and_then(|label| label.as_ref())
+                        .and_then(|label| {
+                            let (x, y) = camera.tile_point(
+                                tile.id,
+                                tile_layer.extent,
+                                label.anchor.0,
+                                label.anchor.1,
+                            );
+                            if !bounds.contains((x, y)) {
+                                return None;
+                            }
+                            painter
+                                .try_place_label(label, (x, y))
+                                .map(|transform| (x, y, transform))
+                        })
+                };
+                if let Some((x, y, transform)) = placement {
+                    let bx = (x / SYMBOL_BUCKET_SPAN).floor() as i32;
+                    let by = (y / SYMBOL_BUCKET_SPAN).floor() as i32;
+                    buckets
+                        .entry((bx, by))
+                        .or_default()
+                        .push(PlacedLabel { key, transform });
+                }
+            }
+        }
+    }
+    order_symbol_buckets(camera, buckets)
+}
+
+/// Cooperatively pre-places every [`LayerGroup::SymbolRun`] during
+/// `PreparedMap::load_with_style` on `wasm32` so initial mount runs with zero
+/// synchronous symbol work inside `requestAnimationFrame`.
+#[cfg(target_arch = "wasm32")]
+#[expect(
+    clippy::future_not_send,
+    reason = "symbol pre-placement runs on the single-threaded browser main thread"
+)]
+async fn prewarm_symbol_buckets(
+    painter: &mut MapPainter,
+    style: &MapStyle,
+    camera: Camera,
+    tiles: &SourceTiles,
+    cache: &Rc<RefCell<TileCache>>,
+) -> BTreeMap<(usize, usize), PrewarmedSymbols> {
+    let bounds = symbol_label_bounds(camera);
+    painter.occupied_labels.clear();
+    let mut prewarmed = BTreeMap::new();
+    for group in layer_groups(&style.layers) {
+        let LayerGroup::SymbolRun { layers } = group else {
+            continue;
+        };
+        let tile_ids = symbol_run_tile_ids_for(style, tiles, layers.clone(), camera.zoom);
+        let buckets = place_symbol_buckets_cooperative(
+            painter,
+            style,
+            layers.clone(),
+            camera,
+            bounds,
+            tiles,
+            cache,
+        )
+        .await;
+        prewarmed.insert(
+            (layers.start, layers.end),
+            PrewarmedSymbols {
+                camera,
+                bounds,
+                tiles: tile_ids,
+                buckets,
+            },
+        );
+    }
+    prewarmed
+}
+
+/// Squared logical distance from `camera`'s viewport center to `tile`'s center,
+/// used to order progressive tile and label reveals center-outward.
+fn tile_center_distance_sq(camera: Camera, tile: TileId) -> f64 {
+    let half = f64::from(TILE_SIZE) * 0.5;
+    let center = camera.tile_transform(tile) * Point::new(half, half);
+    let dx = f64::mul_add(f64::from(camera.viewport.width), -0.5, center.x);
+    let dy = f64::mul_add(f64::from(camera.viewport.height), -0.5, center.y);
+    dx.mul_add(dx, dy * dy)
 }
 
 /// A viewport-bound layer recorded once for the prepared camera — today
@@ -874,21 +1139,19 @@ impl std::fmt::Debug for RecordedLayer {
     }
 }
 
-/// One paint-order unit in the installed recording: either a single style
-/// layer or a maximal contiguous run of batched vector layers (`Fill`,
-/// `FillExtrusion`, `Line`, `Circle`) sharing one vector source.
+/// One paint-order unit in the installed recording: a single style layer, a
+/// maximal contiguous run of batched vector layers (`Fill`, `FillExtrusion`,
+/// `Line`, `Circle`) sharing one vector source, or a maximal contiguous run of
+/// `Symbol` layers recorded into a retained label picture.
 enum LayerGroup {
     Single(usize),
     VectorRun {
         source: String,
         layers: std::ops::Range<usize>,
     },
-}
-
-/// Where one layer group's commands live in the installed recording.
-struct LayerSlot {
-    group: LayerGroup,
-    region: RecordRegion,
+    SymbolRun {
+        layers: std::ops::Range<usize>,
+    },
 }
 
 fn batched_vector_source(layer: &StyleLayer) -> Option<&str> {
@@ -901,8 +1164,8 @@ fn batched_vector_source(layer: &StyleLayer) -> Option<&str> {
 }
 
 /// Groups maximal contiguous runs of batched vector layers sharing one source
-/// so each tile composites its stacked vector layers into one clipped picture
-/// while preserving exact style paint order (water-rs/map-gpu#108).
+/// and maximal contiguous runs of symbol layers while preserving exact style
+/// paint order.
 fn layer_groups(layers: &[StyleLayer]) -> Vec<LayerGroup> {
     let mut groups = Vec::new();
     let mut index = 0;
@@ -917,6 +1180,13 @@ fn layer_groups(layers: &[StyleLayer]) -> Vec<LayerGroup> {
                 layers: index..end,
             });
             index = end;
+        } else if layers[index].kind == LayerKind::Symbol {
+            let mut end = index + 1;
+            while end < layers.len() && layers[end].kind == LayerKind::Symbol {
+                end += 1;
+            }
+            groups.push(LayerGroup::SymbolRun { layers: index..end });
+            index = end;
         } else {
             groups.push(LayerGroup::Single(index));
             index += 1;
@@ -925,65 +1195,295 @@ fn layer_groups(layers: &[StyleLayer]) -> Vec<LayerGroup> {
     groups
 }
 
-impl PreparedMap {
-    /// Records every style layer, in paint order, grouping maximal contiguous
-    /// runs of batched vector layers on the same source into one region and
-    /// one clipped [`Picture`] per tile, so stacked vector layers share one
-    /// retained tile texture in the engine's picture cache.
-    fn record_layers(
-        &mut self,
-        recorder: &mut Recorder,
-        live: &Binding<Camera>,
-        resources: &dyn Resources,
-    ) -> Vec<LayerSlot> {
-        let camera = live.snapshot();
-        self.painter.occupied_labels.clear();
-        let groups = layer_groups(&self.style.layers);
-        let slots = groups
-            .into_iter()
-            .map(|group| {
-                let region = recorder.region(|recorder| {
-                    self.record_group(recorder, &group, camera, live, resources);
-                });
-                LayerSlot { group, region }
-            })
-            .collect();
-        self.label_registrations.end_frame();
-        slots
-    }
+/// Logical bounds around `camera`'s viewport within which symbol labels are
+/// placed so short pans translate the retained label picture without
+/// re-recording.
+fn symbol_label_bounds(camera: Camera) -> Rect {
+    let base = camera_render_bounds(camera);
+    base.inflate(
+        f64::from(camera.viewport.width) * 0.5,
+        f64::from(camera.viewport.height) * 0.5,
+    )
+}
 
-    /// Records one [`LayerGroup`] as it reads at `camera`'s zoom.
-    fn record_group(
-        &mut self,
-        recorder: &mut Recorder,
-        group: &LayerGroup,
-        camera: Camera,
-        live: &Binding<Camera>,
-        resources: &dyn Resources,
-    ) {
-        match group {
-            LayerGroup::Single(index) => {
-                self.record_layer(recorder, *index, camera, live, resources);
-            }
-            LayerGroup::VectorRun { source, layers } => {
-                let Self {
-                    style,
-                    tiles,
-                    cache,
-                    ..
-                } = self;
-                MapPainter::paint_tile_run(
-                    recorder,
-                    style,
-                    source,
-                    layers.clone(),
-                    camera,
-                    live,
-                    tiles,
-                    &mut cache.borrow_mut(),
-                );
+/// Whether `current`'s viewport mapped back into `recorded`'s screen space
+/// stays inside `bounds`.
+fn symbol_bounds_cover_viewport(recorded: Camera, bounds: Rect, current: Camera) -> bool {
+    let viewport = Rect::new(
+        0.0,
+        0.0,
+        f64::from(current.viewport.width),
+        f64::from(current.viewport.height),
+    );
+    let mapped = camera_transform(recorded, current).map_or(viewport, |transform| {
+        transform.inverse().transform_rect_bbox(viewport)
+    });
+    bounds.x0 <= mapped.x0
+        && mapped.x1 <= bounds.x1
+        && bounds.y0 <= mapped.y0
+        && mapped.y1 <= bounds.y1
+}
+
+/// Logical tile span (points) of each spatial symbol-label bucket.
+const SYMBOL_BUCKET_SPAN: f64 = 256.0;
+
+/// Maximum zoom-level drift before retained symbol buckets re-record at the new
+/// camera zoom (~3.5% scale change). Absorbs Web Mercator latitude-pan zoom
+/// drift while re-recording promptly on user zoom gestures.
+const SYMBOL_ZOOM_TOLERANCE: f64 = 0.05;
+
+/// One placed label queued into a spatial bucket for recording into a
+/// retained [`Picture`].
+struct PlacedLabel {
+    key: TileFeatureKey,
+    transform: Affine,
+}
+
+#[cfg(target_arch = "wasm32")]
+#[derive(Default)]
+struct CachedVectorTiles {
+    desired_keys: HashSet<TileRunKey>,
+    ready: Vec<(TileRunKey, TileId, Picture)>,
+    missing: Vec<(TileRunKey, Arc<VectorTile>)>,
+}
+
+fn order_symbol_buckets(
+    camera: Camera,
+    buckets: BTreeMap<(i32, i32), Vec<PlacedLabel>>,
+) -> VecDeque<Vec<PlacedLabel>> {
+    let center_x = f64::from(camera.viewport.width) * 0.5;
+    let center_y = f64::from(camera.viewport.height) * 0.5;
+    let mut ordered: Vec<((i32, i32), Vec<PlacedLabel>)> = buckets.into_iter().collect();
+    ordered.sort_by(|(a, _), (b, _)| {
+        let dist = |(bx, by): (i32, i32)| {
+            let dx = (f64::from(bx) + 0.5).mul_add(SYMBOL_BUCKET_SPAN, -center_x);
+            let dy = (f64::from(by) + 0.5).mul_add(SYMBOL_BUCKET_SPAN, -center_y);
+            dx.mul_add(dx, dy * dy)
+        };
+        dist(*a).total_cmp(&dist(*b))
+    });
+    ordered
+        .into_iter()
+        .filter_map(|(_, labels)| (!labels.is_empty()).then_some(labels))
+        .collect()
+}
+
+fn symbol_run_tile_ids_for(
+    style: &MapStyle,
+    tiles: &SourceTiles,
+    layers: std::ops::Range<usize>,
+    zoom: f64,
+) -> HashSet<TileId> {
+    let mut ids = HashSet::new();
+    for index in layers {
+        let layer = &style.layers[index];
+        if !layer.active(zoom) {
+            continue;
+        }
+        if let Some(source) = layer.source.as_deref()
+            && let Some(source_tiles) = tiles.vector.get(source)
+        {
+            for tile in source_tiles {
+                ids.insert(tile.id);
             }
         }
+    }
+    ids
+}
+
+fn record_one_symbol_bucket(
+    labels: &[PlacedLabel],
+    scale: f32,
+    cache: &mut TileCache,
+    registrations: &mut Registrations,
+    resources: &dyn Resources,
+) -> Picture {
+    let scale_f64 = f64::from(scale.max(1.0));
+    Picture::record(|frozen| {
+        frozen.transform(Affine::scale(scale_f64), |frozen| {
+            for placed in labels {
+                if let Some(Some(label)) = cache.labels.get(&placed.key) {
+                    MapPainter::paint_placed_label(
+                        frozen,
+                        label,
+                        placed.transform,
+                        registrations,
+                        resources,
+                    );
+                }
+            }
+        });
+    })
+}
+
+impl PreparedMap {
+    /// Collects the clipped [`Picture`]s for every active vector tile in
+    /// `source_name` / `layers`, ordered closest to `camera`'s viewport center
+    /// first so progressive mounts reveal central tiles ahead of edge tiles.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn vector_run_tiles(
+        &self,
+        source_name: &str,
+        layers: std::ops::Range<usize>,
+        camera: Camera,
+    ) -> Vec<(TileRunKey, TileId, Picture)> {
+        let active: Box<[usize]> = layers
+            .filter(|&index| self.style.layers[index].active(camera.zoom))
+            .collect();
+        if active.is_empty() {
+            return Vec::new();
+        }
+        let source_tiles = self
+            .tiles
+            .vector
+            .get(source_name)
+            .unwrap_or_else(|| panic!("vector source {source_name} was not prepared"));
+        let mut ordered: Vec<&Arc<VectorTile>> = source_tiles.iter().collect();
+        ordered.sort_by(|a, b| {
+            tile_center_distance_sq(camera, a.id).total_cmp(&tile_center_distance_sq(camera, b.id))
+        });
+        let mut cache = self.cache.borrow_mut();
+        let mut out = Vec::with_capacity(ordered.len());
+        for tile in ordered {
+            let key = TileRunKey {
+                fingerprint: self.style.fingerprint,
+                source: source_name.to_owned(),
+                tile: tile.id,
+                layers: active.clone(),
+            };
+            let picture = cache.pictures.get_or_insert(
+                &key,
+                |picture| picture.byte_len,
+                || record_tile_run(&self.style.layers, &active, camera, tile),
+            );
+            if !picture.empty {
+                out.push((key, tile.id, picture.picture.clone()));
+            }
+        }
+        out
+    }
+
+    /// Collects already-cached vector tile pictures on `wasm32` without
+    /// synchronously recording uncached tiles inside `requestAnimationFrame`.
+    #[cfg(target_arch = "wasm32")]
+    fn vector_run_tiles_cached(
+        &self,
+        source_name: &str,
+        layers: std::ops::Range<usize>,
+        camera: Camera,
+    ) -> CachedVectorTiles {
+        let active: Box<[usize]> = layers
+            .filter(|&index| self.style.layers[index].active(camera.zoom))
+            .collect();
+        if active.is_empty() {
+            return CachedVectorTiles::default();
+        }
+        let source_tiles = self
+            .tiles
+            .vector
+            .get(source_name)
+            .unwrap_or_else(|| panic!("vector source {source_name} was not prepared"));
+        let mut ordered: Vec<&Arc<VectorTile>> = source_tiles.iter().collect();
+        ordered.sort_by(|a, b| {
+            tile_center_distance_sq(camera, a.id).total_cmp(&tile_center_distance_sq(camera, b.id))
+        });
+        let mut cache = self.cache.borrow_mut();
+        let mut desired_keys = HashSet::with_capacity(ordered.len());
+        let mut ready = Vec::with_capacity(ordered.len());
+        let mut missing = Vec::new();
+        for tile in ordered {
+            let key = TileRunKey {
+                fingerprint: self.style.fingerprint,
+                source: source_name.to_owned(),
+                tile: tile.id,
+                layers: active.clone(),
+            };
+            desired_keys.insert(key.clone());
+            if let Some(picture) = cache.pictures.get(&key) {
+                if !picture.empty {
+                    ready.push((key, tile.id, picture.picture.clone()));
+                }
+            } else {
+                missing.push((key, Arc::clone(tile)));
+            }
+        }
+        CachedVectorTiles {
+            desired_keys,
+            ready,
+            missing,
+        }
+    }
+
+    /// The tile IDs currently loaded for the vector sources named by `layers`,
+    /// used to detect when newly loaded edge tiles supply unseen labels.
+    fn symbol_run_tile_ids(&self, layers: std::ops::Range<usize>, zoom: f64) -> HashSet<TileId> {
+        symbol_run_tile_ids_for(&self.style, &self.tiles, layers, zoom)
+    }
+
+    /// Takes cooperatively pre-placed symbol buckets if they match `camera` and
+    /// `tiles` so `Retained` does zero synchronous placement on first mount.
+    #[cfg(target_arch = "wasm32")]
+    fn take_prewarmed_symbols(
+        &mut self,
+        layers: &std::ops::Range<usize>,
+        camera: Camera,
+        tiles: &HashSet<TileId>,
+    ) -> Option<PrewarmedSymbols> {
+        let key = (layers.start, layers.end);
+        let matches = self.prewarmed_symbols.get(&key).is_some_and(|prewarmed| {
+            (prewarmed.camera.zoom - camera.zoom).abs() <= SYMBOL_ZOOM_TOLERANCE
+                && symbol_bounds_cover_viewport(prewarmed.camera, prewarmed.bounds, camera)
+                && tiles.is_subset(&prewarmed.tiles)
+        });
+        matches
+            .then(|| self.prewarmed_symbols.remove(&key))
+            .flatten()
+    }
+
+    /// Runs global collision placement across `layers` within `bounds` and
+    /// partitions placed labels into `256×256`-point spatial [`Picture`]s at
+    /// display `scale`, ordered closest to `camera`'s viewport center first.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn record_symbol_buckets(
+        &mut self,
+        layers: std::ops::Range<usize>,
+        camera: Camera,
+        bounds: Rect,
+        scale: f32,
+        registrations: &mut Registrations,
+        resources: &dyn Resources,
+    ) -> Vec<Picture> {
+        let Self {
+            style,
+            tiles,
+            painter,
+            cache,
+            ..
+        } = self;
+        let mut cache = cache.borrow_mut();
+        let mut buckets: BTreeMap<(i32, i32), Vec<PlacedLabel>> = BTreeMap::new();
+        for index in layers {
+            let layer = &style.layers[index];
+            if !layer.active(camera.zoom) {
+                continue;
+            }
+            painter.place_symbol_layer(
+                style,
+                index,
+                layer,
+                camera,
+                tiles,
+                bounds,
+                &mut cache,
+                &mut buckets,
+            );
+        }
+        order_symbol_buckets(camera, buckets)
+            .into_iter()
+            .map(|labels| {
+                record_one_symbol_bucket(&labels, scale, &mut cache, registrations, resources)
+            })
+            .collect()
     }
 
     /// Records style layer `index` as it reads at `camera`'s zoom.
@@ -1004,6 +1504,7 @@ impl PreparedMap {
             label_registrations,
             recorded,
             cache,
+            ..
         } = self;
         painter.paint_layer(
             recorder,
@@ -1041,46 +1542,6 @@ impl PreparedMap {
             LayerKind::Background | LayerKind::Raster | LayerKind::Hillshade
         )
     }
-
-    /// Whether style layer `index` places labels, which a camera move records
-    /// again.
-    fn layer_places_labels(&self, index: usize) -> bool {
-        self.style.layers[index].kind == LayerKind::Symbol
-    }
-
-    /// Records `slots` again for the camera `live` now holds: layers that
-    /// switched on or off at the new zoom or read it, and every symbol layer,
-    /// whose labels place against the new view.
-    fn follow_camera(
-        &mut self,
-        slots: &[LayerSlot],
-        previous: Camera,
-        live: &Binding<Camera>,
-        resources: &dyn Resources,
-    ) {
-        let camera = live.snapshot();
-        self.painter.occupied_labels.clear();
-        for slot in slots {
-            let needs_record = match &slot.group {
-                LayerGroup::Single(index) => {
-                    let switched = self.layer_active(*index, previous.zoom)
-                        != self.layer_active(*index, camera.zoom);
-                    let zoomed = (previous.zoom - camera.zoom).abs() > f64::EPSILON
-                        && self.layer_reads_zoom(*index);
-                    switched || zoomed || self.layer_places_labels(*index)
-                }
-                LayerGroup::VectorRun { layers, .. } => layers.clone().any(|index| {
-                    self.layer_active(index, previous.zoom) != self.layer_active(index, camera.zoom)
-                }),
-            };
-            if needs_record {
-                slot.region.record(|recorder| {
-                    self.record_group(recorder, &slot.group, camera, live, resources);
-                });
-            }
-        }
-        self.label_registrations.end_frame();
-    }
 }
 
 /// The affine mapping screen space under `source` to screen space under
@@ -1117,17 +1578,23 @@ async fn load_source_tiles(
 ) -> Result<LoadedTiles, MapLoadError> {
     let encoding = source.encoding;
     match source.kind {
-        SourceKind::Vector => load_tiles(
-            options,
-            source_name,
-            source,
-            ids,
-            cache,
-            |cache| &mut cache.vector,
-            move |id, bytes| VectorTile::decode(id, bytes.to_vec()),
-        )
-        .await
-        .map(LoadedTiles::Vector),
+        SourceKind::Vector => {
+            #[cfg(not(target_arch = "wasm32"))]
+            let result = load_tiles(
+                options,
+                source_name,
+                source,
+                ids,
+                cache,
+                |cache| &mut cache.vector,
+                move |id, bytes| VectorTile::decode(id, bytes.to_vec()),
+            )
+            .await;
+            #[cfg(target_arch = "wasm32")]
+            let result =
+                load_vector_tiles_cooperative(options, source_name, source, ids, cache).await;
+            result.map(LoadedTiles::Vector)
+        }
         SourceKind::Raster => load_tiles(
             options,
             source_name,
@@ -1153,6 +1620,7 @@ async fn load_source_tiles(
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 #[allow(
     clippy::future_not_send,
     reason = "tile loading runs on WaterUI's main-thread local executor and uses an Rc tile cache"
@@ -1212,6 +1680,160 @@ where
         let (index, tile) = result?;
         tiles[index] = Some(tile);
         futures_lite::future::yield_now().await;
+    }
+    Ok(tiles
+        .into_iter()
+        .map(|tile| tile.expect("every requested map tile must complete"))
+        .collect())
+}
+
+#[cfg(target_arch = "wasm32")]
+#[allow(
+    clippy::future_not_send,
+    reason = "tile loading runs on WaterUI's main-thread local executor and uses an Rc tile cache"
+)]
+async fn load_vector_tiles_cooperative(
+    options: &MapGpu,
+    source_name: &str,
+    source: &TileSource,
+    ids: &[TileId],
+    cache: Rc<RefCell<TileCache>>,
+) -> Result<Vec<Arc<VectorTile>>, MapLoadError> {
+    enum Fetched {
+        Cached(Arc<VectorTile>),
+        Bytes(TileId, zenwave::utils::Bytes),
+    }
+    if source.templates.is_empty() {
+        return Err(MapLoadError::Unsupported(format!(
+            "source {source_name} has no tile templates"
+        )));
+    }
+    let requests = ids.iter().copied().enumerate().map(|(index, id)| {
+        let cached = cache.borrow_mut().vector.get(source_name, id);
+        let template_index = (usize::try_from(id.x).unwrap_or(0)
+            + usize::try_from(id.y).unwrap_or(0))
+            % source.templates.len();
+        let url = tile_url(&source.templates[template_index], id);
+        async move {
+            if let Some(tile) = cached {
+                return Ok((index, Fetched::Cached(tile)));
+            }
+            let bytes = network::fetch(
+                &url,
+                options.maximum_tile_bytes.get(),
+                options.network_request_timeout(),
+            )
+            .await?;
+            Ok::<_, MapLoadError>((index, Fetched::Bytes(id, bytes)))
+        }
+    });
+    let mut requests =
+        stream::iter(requests).buffer_unordered(options.in_flight_tile_request_limit().get());
+    let mut tiles = vec![None; ids.len()];
+    while let Some(result) = requests.next().await {
+        let (index, fetched) = result?;
+        let tile = match fetched {
+            Fetched::Cached(tile) => tile,
+            Fetched::Bytes(id, bytes) => {
+                yield_macrotask().await;
+                let tile = Arc::new(
+                    VectorTile::decode_cooperative(
+                        id,
+                        bytes.to_vec(),
+                        WASM_SLICE_BUDGET,
+                        yield_macrotask,
+                    )
+                    .await?,
+                );
+                let mut cache = cache.borrow_mut();
+                if let Some((replaced_source, replaced_tile)) =
+                    cache.vector.insert(source_name.to_owned(), &tile)
+                {
+                    cache.pictures.release_tile(&replaced_source, replaced_tile);
+                }
+                cache.enforce_budget();
+                tile
+            }
+        };
+        tiles[index] = Some(tile);
+    }
+    Ok(tiles
+        .into_iter()
+        .map(|tile| tile.expect("every requested map tile must complete"))
+        .collect())
+}
+
+#[cfg(target_arch = "wasm32")]
+#[allow(
+    clippy::future_not_send,
+    reason = "tile loading runs on WaterUI's main-thread local executor and uses an Rc tile cache"
+)]
+async fn load_tiles<T, Decode>(
+    options: &MapGpu,
+    source_name: &str,
+    source: &TileSource,
+    ids: &[TileId],
+    cache: Rc<RefCell<TileCache>>,
+    select: fn(&mut TileCache) -> &mut TileMap<T>,
+    decode: Decode,
+) -> Result<Vec<Arc<T>>, MapLoadError>
+where
+    T: CachedTile + Send + 'static,
+    Decode: Fn(TileId, zenwave::utils::Bytes) -> Result<T, MapLoadError> + Clone + Send + 'static,
+{
+    enum Fetched<T> {
+        Cached(Arc<T>),
+        Bytes(TileId, zenwave::utils::Bytes),
+    }
+    if source.templates.is_empty() {
+        return Err(MapLoadError::Unsupported(format!(
+            "source {source_name} has no tile templates"
+        )));
+    }
+    let requests = ids.iter().copied().enumerate().map(|(index, id)| {
+        let cached = select(&mut cache.borrow_mut()).get(source_name, id);
+        let template_index = (usize::try_from(id.x).unwrap_or(0)
+            + usize::try_from(id.y).unwrap_or(0))
+            % source.templates.len();
+        let url = tile_url(&source.templates[template_index], id);
+        async move {
+            if let Some(tile) = cached {
+                return Ok((index, Fetched::Cached(tile)));
+            }
+            let bytes = network::fetch(
+                &url,
+                options.maximum_tile_bytes.get(),
+                options.network_request_timeout(),
+            )
+            .await?;
+            Ok::<_, MapLoadError>((index, Fetched::Bytes(id, bytes)))
+        }
+    });
+    let mut requests =
+        stream::iter(requests).buffer_unordered(options.in_flight_tile_request_limit().get());
+    let mut tiles = vec![None; ids.len()];
+    while let Some(result) = requests.next().await {
+        let (index, fetched) = result?;
+        let tile = match fetched {
+            Fetched::Cached(tile) => tile,
+            Fetched::Bytes(id, bytes) => {
+                // On single-threaded wasm32, yield a browser macrotask before
+                // decoding each tile so concurrent fetch completions never
+                // pile up in one microtask checkpoint.
+                yield_macrotask().await;
+                let decode = decode.clone();
+                let tile = Arc::new(unblock(move || decode(id, bytes)).await?);
+                let mut cache = cache.borrow_mut();
+                if let Some((replaced_source, replaced_tile)) =
+                    select(&mut cache).insert(source_name.to_owned(), &tile)
+                {
+                    cache.pictures.release_tile(&replaced_source, replaced_tile);
+                }
+                cache.enforce_budget();
+                tile
+            }
+        };
+        tiles[index] = Some(tile);
     }
     Ok(tiles
         .into_iter()
@@ -2036,41 +2658,454 @@ pub fn map_surface_with_interaction(
     host::view(map)
 }
 
-/// What fixes the structure of the installed recording: a different one is
-/// recorded whole, anything else follows the camera in place.
+/// What fixes the layer-tree structure of the installed recording: a different
+/// style, box, or scale rebuilds the container tree, while camera moves and
+/// subsequent tile generations reconcile tile and label layers in place.
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct StructureKey {
-    /// The prepared map the recording draws, `None` before the first lands.
-    generation: Option<u64>,
+    /// Fingerprint of the mounted style, `None` before the first map lands.
+    style_fingerprint: Option<u64>,
     /// The box in points.
     viewport: Viewport,
     /// Pixels per point.
     scale: f32,
 }
 
-/// The installed recording's moving parts.
+/// One mounted vector tile inside a [`MountedGroup::VectorRun`] container layer.
+struct MountedTile {
+    layer: Layer,
+}
+
+/// One vector tile queued to mount into a [`MountedGroup::VectorRun`] layer.
+struct PendingTile {
+    key: TileRunKey,
+    tile: TileId,
+    picture: Picture,
+}
+
+/// One spatial symbol bucket waiting to mount into a [`MountedGroup::SymbolRun`].
+enum PendingSymbolBucket {
+    #[cfg(not(target_arch = "wasm32"))]
+    Picture(Picture),
+    #[cfg(target_arch = "wasm32")]
+    Labels(Vec<PlacedLabel>),
+}
+
+#[cfg(target_arch = "wasm32")]
+struct CompletedSymbolRefresh {
+    camera: Camera,
+    bounds: Rect,
+    tiles: HashSet<TileId>,
+    buckets: VecDeque<Vec<PlacedLabel>>,
+}
+
+/// Boxed state for a mounted [`MountedGroup::SymbolRun`] so the enum stays small.
+struct SymbolRunState {
+    layers: std::ops::Range<usize>,
+    container: Layer,
+    mounted: Vec<Layer>,
+    staged: Vec<Layer>,
+    pending: VecDeque<PendingSymbolBucket>,
+    pending_camera: Option<Camera>,
+    pending_bounds: Rect,
+    pending_tiles: HashSet<TileId>,
+    symbol_camera: Option<Camera>,
+    symbol_bounds: Rect,
+    symbol_tiles: HashSet<TileId>,
+    registrations: Registrations,
+    pending_registrations: Option<Registrations>,
+    #[cfg(target_arch = "wasm32")]
+    refresh_epoch: Rc<Cell<u64>>,
+    #[cfg(target_arch = "wasm32")]
+    async_result: Rc<RefCell<Option<CompletedSymbolRefresh>>>,
+    #[cfg(target_arch = "wasm32")]
+    in_flight_camera: Option<Camera>,
+    #[cfg(target_arch = "wasm32")]
+    in_flight_bounds: Rect,
+    #[cfg(target_arch = "wasm32")]
+    in_flight_tiles: HashSet<TileId>,
+}
+
+impl SymbolRunState {
+    const fn active_coverage(&self) -> (Option<Camera>, Rect, &HashSet<TileId>) {
+        #[cfg(target_arch = "wasm32")]
+        if self.in_flight_camera.is_some() {
+            return (
+                self.in_flight_camera,
+                self.in_flight_bounds,
+                &self.in_flight_tiles,
+            );
+        }
+        if self.pending_camera.is_some() {
+            (
+                self.pending_camera,
+                self.pending_bounds,
+                &self.pending_tiles,
+            )
+        } else {
+            (self.symbol_camera, self.symbol_bounds, &self.symbol_tiles)
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[expect(clippy::too_many_arguments, reason = "explicit refresh inputs")]
+    fn stage_refresh(
+        &mut self,
+        prepared: &mut PreparedMap,
+        camera: Camera,
+        scale: f32,
+        drop_mounted: bool,
+        new_tiles: HashSet<TileId>,
+        resources: &dyn Resources,
+        _shared: &Arc<Shared>,
+    ) -> Vec<Layer> {
+        let mut removed = std::mem::take(&mut self.staged);
+        if drop_mounted {
+            removed.append(&mut self.mounted);
+            self.symbol_camera = None;
+            self.symbol_bounds = Rect::ZERO;
+            self.symbol_tiles.clear();
+        }
+        let bounds = symbol_label_bounds(camera);
+        let mut registrations = Registrations::default();
+        let buckets = prepared.record_symbol_buckets(
+            self.layers.clone(),
+            camera,
+            bounds,
+            scale,
+            &mut registrations,
+            resources,
+        );
+        self.pending = buckets
+            .into_iter()
+            .map(PendingSymbolBucket::Picture)
+            .collect();
+        self.pending_camera = Some(camera);
+        self.pending_bounds = bounds;
+        self.pending_tiles = new_tiles;
+        self.pending_registrations = Some(registrations);
+        removed
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    #[expect(clippy::too_many_arguments, reason = "explicit refresh inputs")]
+    fn stage_refresh(
+        &mut self,
+        prepared: &mut PreparedMap,
+        camera: Camera,
+        _scale: f32,
+        drop_mounted: bool,
+        new_tiles: HashSet<TileId>,
+        _resources: &dyn Resources,
+        shared: &Arc<Shared>,
+    ) -> Vec<Layer> {
+        let mut removed = std::mem::take(&mut self.staged);
+        if drop_mounted {
+            removed.append(&mut self.mounted);
+            self.symbol_camera = None;
+            self.symbol_bounds = Rect::ZERO;
+            self.symbol_tiles.clear();
+        }
+        self.pending.clear();
+        self.pending_camera = None;
+        self.pending_registrations = None;
+        *self.async_result.borrow_mut() = None;
+
+        if let Some(prewarmed) = prepared.take_prewarmed_symbols(&self.layers, camera, &new_tiles) {
+            self.refresh_epoch
+                .set(self.refresh_epoch.get().wrapping_add(1));
+            self.in_flight_camera = None;
+            self.in_flight_bounds = Rect::ZERO;
+            self.in_flight_tiles.clear();
+            self.pending = prewarmed
+                .buckets
+                .into_iter()
+                .map(PendingSymbolBucket::Labels)
+                .collect();
+            self.pending_camera = Some(prewarmed.camera);
+            self.pending_bounds = prewarmed.bounds;
+            self.pending_tiles = prewarmed.tiles;
+            self.pending_registrations = Some(Registrations::default());
+            return removed;
+        }
+
+        let bounds = symbol_label_bounds(camera);
+        let epoch = self.refresh_epoch.get().wrapping_add(1);
+        self.refresh_epoch.set(epoch);
+        self.in_flight_camera = Some(camera);
+        self.in_flight_bounds = bounds;
+        self.in_flight_tiles.clone_from(&new_tiles);
+
+        let style = prepared.style.clone();
+        let layers = self.layers.clone();
+        let tiles = prepared.tiles.clone();
+        let cache = Rc::clone(&prepared.cache);
+        let fonts = prepared.painter.fonts.clone();
+        let refresh_epoch = Rc::clone(&self.refresh_epoch);
+        let async_result = Rc::clone(&self.async_result);
+        let shared = Arc::clone(shared);
+        spawn_local(async move {
+            let mut painter = MapPainter::new(fonts);
+            let buckets = place_symbol_buckets_cooperative(
+                &mut painter,
+                &style,
+                layers,
+                camera,
+                bounds,
+                &tiles,
+                &cache,
+            )
+            .await;
+            if refresh_epoch.get() == epoch {
+                *async_result.borrow_mut() = Some(CompletedSymbolRefresh {
+                    camera,
+                    bounds,
+                    tiles: new_tiles,
+                    buckets,
+                });
+                shared.wake();
+            }
+        })
+        .detach();
+        removed
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    fn poll_async_refresh(&mut self) -> Vec<Layer> {
+        let Some(completed) = self.async_result.borrow_mut().take() else {
+            return Vec::new();
+        };
+        let removed = std::mem::take(&mut self.staged);
+        self.in_flight_camera = None;
+        self.in_flight_bounds = Rect::ZERO;
+        self.in_flight_tiles.clear();
+        self.pending = completed
+            .buckets
+            .into_iter()
+            .map(PendingSymbolBucket::Labels)
+            .collect();
+        self.pending_camera = Some(completed.camera);
+        self.pending_bounds = completed.bounds;
+        self.pending_tiles = completed.tiles;
+        self.pending_registrations = Some(Registrations::default());
+        removed
+    }
+}
+
+/// One mounted layer-group container under the retained surface root, keeping
+/// exact style paint order while allowing per-tile and per-bucket child layers
+/// to update without invalidating unrelated retained picture domains.
+enum MountedGroup {
+    Single {
+        index: usize,
+        layer: Layer,
+        region: RecordRegion,
+    },
+    VectorRun {
+        source: String,
+        layers: std::ops::Range<usize>,
+        container: Layer,
+        mounted: HashMap<TileRunKey, MountedTile>,
+        pending: VecDeque<PendingTile>,
+        #[cfg(target_arch = "wasm32")]
+        prewarm_epoch: Rc<Cell<u64>>,
+        #[cfg(target_arch = "wasm32")]
+        needs_reconcile: Rc<Cell<bool>>,
+    },
+    SymbolRun(Box<SymbolRunState>),
+}
+
+impl MountedGroup {
+    fn container(&self) -> &Layer {
+        match self {
+            Self::Single { layer, .. }
+            | Self::VectorRun {
+                container: layer, ..
+            } => layer,
+            Self::SymbolRun(state) => &state.container,
+        }
+    }
+
+    fn has_pending(&self) -> bool {
+        match self {
+            Self::Single { .. } => false,
+            Self::VectorRun { pending, .. } => !pending.is_empty(),
+            Self::SymbolRun(state) => !state.pending.is_empty(),
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn reconcile_vector_tiles(
+        &mut self,
+        prepared: &PreparedMap,
+        camera: Camera,
+        _shared: &Arc<Shared>,
+    ) -> Vec<Layer> {
+        let Self::VectorRun {
+            source,
+            layers,
+            mounted,
+            pending,
+            ..
+        } = self
+        else {
+            return Vec::new();
+        };
+        let desired = prepared.vector_run_tiles(source, layers.clone(), camera);
+        let desired_keys: HashSet<TileRunKey> =
+            desired.iter().map(|(key, _, _)| key.clone()).collect();
+        let drop_keys: Vec<TileRunKey> = mounted
+            .keys()
+            .filter(|key| !desired_keys.contains(*key))
+            .cloned()
+            .collect();
+        let mut removed = Vec::with_capacity(drop_keys.len());
+        for key in drop_keys {
+            if let Some(tile) = mounted.remove(&key) {
+                removed.push(tile.layer);
+            }
+        }
+        pending.clear();
+        for (key, tile, picture) in desired {
+            if !mounted.contains_key(&key) {
+                pending.push_back(PendingTile { key, tile, picture });
+            }
+        }
+        removed
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    fn reconcile_vector_tiles(
+        &mut self,
+        prepared: &PreparedMap,
+        camera: Camera,
+        shared: &Arc<Shared>,
+    ) -> Vec<Layer> {
+        let Self::VectorRun {
+            source,
+            layers,
+            mounted,
+            pending,
+            prewarm_epoch,
+            needs_reconcile,
+            ..
+        } = self
+        else {
+            return Vec::new();
+        };
+        needs_reconcile.set(false);
+        let CachedVectorTiles {
+            desired_keys,
+            ready,
+            missing,
+        } = prepared.vector_run_tiles_cached(source, layers.clone(), camera);
+        let missing_tiles: HashSet<TileId> = missing.iter().map(|(key, _)| key.tile).collect();
+        let drop_keys: Vec<TileRunKey> = mounted
+            .keys()
+            .filter(|key| !desired_keys.contains(*key) && !missing_tiles.contains(&key.tile))
+            .cloned()
+            .collect();
+        let mut removed = Vec::with_capacity(drop_keys.len());
+        for key in drop_keys {
+            if let Some(tile) = mounted.remove(&key) {
+                removed.push(tile.layer);
+            }
+        }
+        pending.clear();
+        for (key, tile, picture) in ready {
+            if !mounted.contains_key(&key) {
+                pending.push_back(PendingTile { key, tile, picture });
+            }
+        }
+        if !missing.is_empty() {
+            let epoch = prewarm_epoch.get().wrapping_add(1);
+            prewarm_epoch.set(epoch);
+            let style_layers = prepared.style.layers.clone();
+            let cache = Rc::clone(&prepared.cache);
+            let prewarm_epoch = Rc::clone(prewarm_epoch);
+            let needs_reconcile = Rc::clone(needs_reconcile);
+            let shared = Arc::clone(shared);
+            spawn_local(async move {
+                for (key, tile) in missing {
+                    if prewarm_epoch.get() != epoch {
+                        return;
+                    }
+                    if cache.borrow().pictures.contains(&key) {
+                        continue;
+                    }
+                    yield_macrotask().await;
+                    if prewarm_epoch.get() != epoch {
+                        return;
+                    }
+                    let picture =
+                        record_tile_run_cooperative(&style_layers, &key.layers, camera, &tile)
+                            .await;
+                    if prewarm_epoch.get() != epoch {
+                        return;
+                    }
+                    {
+                        let mut cache_guard = cache.borrow_mut();
+                        let _ = cache_guard.pictures.get_or_insert(
+                            &key,
+                            |entry| entry.byte_len,
+                            || picture,
+                        );
+                        cache_guard.enforce_budget();
+                    }
+                    needs_reconcile.set(true);
+                    shared.wake();
+                }
+            })
+            .detach();
+        }
+        removed
+    }
+}
+
+/// One newly created child layer waiting to be pushed onto its container.
+enum PendingMount {
+    VectorTile(usize, TileRunKey, cherenkov::Content),
+    SymbolBucket(usize, usize, cherenkov::Content),
+}
+
+/// The installed recording's retained layer tree and moving parts.
 struct Drawn {
     /// The camera every placement in the recording follows.
     camera: Binding<Camera>,
-    /// One region per style layer, in paint order.
-    layers: Vec<LayerSlot>,
+    /// The prepared generation last reconciled into this tree.
+    generation: Option<u64>,
+    /// Solid map-background fill layer at the bottom of the root stack.
+    background: Layer,
+    /// One container layer per style layer group, in paint order.
+    groups: Vec<MountedGroup>,
+    /// Overlay layer on top of every style group.
+    overlays_layer: Layer,
     overlays: RecordRegion,
     /// The overlay epoch the overlays were recorded at.
     overlay_epoch: u64,
 }
 
-/// A map retained on a surface: the recording installed on its root layer and
+impl Drawn {
+    fn detach<B: Backend>(&self, tx: &mut cherenkov::Transaction<'_, B>, root: &Layer) {
+        tx[root].remove(&self.background);
+        for group in &self.groups {
+            tx[root].remove(group.container());
+        }
+        tx[root].remove(&self.overlays_layer);
+    }
+}
+
+/// A map retained on a surface: the layer tree installed on its root layer and
 /// the handles that keep it up to date.
 ///
-/// [`Self::update`] records the surface whole only when its structure changes
-/// — a new prepared map, a new box. A camera move moves the recording's
-/// placements through the camera signal and records again only what the move
-/// changes the choice of: the labels, the overlays, and layers crossing a zoom
-/// threshold. Each of those is a region of its own.
+/// [`Self::update`] rebuilds the container tree only when the style, viewport,
+/// or scale changes. Subsequent prepared generations reconcile tile and label
+/// child layers in place so unchanged tiles keep their Cherenkov picture
+/// domains without re-rasterizing.
 pub struct Retained<B: Backend> {
     surface: Surface<B>,
     installed: Option<(StructureKey, Option<Drawn>)>,
-    /// How many times the surface was recorded whole.
+    /// How many times the surface's container tree was installed whole.
     #[cfg(test)]
     installs: usize,
 }
@@ -2092,7 +3127,8 @@ impl<B: Backend> Retained<B> {
     }
 
     /// Brings the recording up to date for the map's state at `pixels` and
-    /// `scale`, answering whether the camera is still moving.
+    /// `scale`, answering whether the camera is still moving or progressive
+    /// tile mounts remain queued.
     #[expect(
         clippy::cast_precision_loss,
         reason = "pixel extents of a surface fit f32 exactly"
@@ -2105,47 +3141,228 @@ impl<B: Backend> Retained<B> {
         scale: f32,
     ) -> bool {
         let frame = scene.resolve_frame(pixels.0 as f32 / scale, pixels.1 as f32 / scale);
+        let style_fingerprint = scene
+            .state
+            .borrow()
+            .prepared
+            .as_ref()
+            .map(|prepared| prepared.style.fingerprint);
         let key = StructureKey {
-            generation: frame.prepared_generation,
+            style_fingerprint,
             viewport: frame.viewport,
             scale,
         };
-        match &mut self.installed {
-            Some((installed, drawn)) if *installed == key => {
-                if let (Some(drawn), Some(camera)) = (drawn, frame.camera) {
-                    Self::follow(drawn, scene, &frame, camera, resources);
-                }
+        let needs_install = self
+            .installed
+            .as_ref()
+            .is_none_or(|(installed, _)| *installed != key);
+        if needs_install {
+            let previous = self.installed.take().and_then(|(_, drawn)| drawn);
+            let drawn = self.install(previous.as_ref(), resources, scene, &frame, scale);
+            self.installed = Some((key, drawn));
+            #[cfg(test)]
+            {
+                self.installs += 1;
             }
-            _ => {
-                let drawn = self.install(resources, scene, &frame, scale);
-                self.installed = Some((key, drawn));
-                #[cfg(test)]
-                {
-                    self.installs += 1;
+        } else if let Some((_, Some(drawn))) = &mut self.installed
+            && let Some(camera) = frame.camera
+        {
+            if drawn.generation == frame.prepared_generation {
+                Self::follow(
+                    &self.surface,
+                    drawn,
+                    scene,
+                    &frame,
+                    camera,
+                    scale,
+                    resources,
+                );
+            } else {
+                Self::reconcile_generation(
+                    &self.surface,
+                    drawn,
+                    scene,
+                    &frame,
+                    camera,
+                    scale,
+                    resources,
+                );
+            }
+        }
+        let has_pending = if let Some((_, Some(drawn))) = &mut self.installed {
+            #[cfg(target_arch = "wasm32")]
+            if let Some(camera) = frame.camera {
+                Self::poll_async_refreshes(&self.surface, drawn, scene, camera);
+            }
+            Self::mount_pending(&self.surface, drawn, scene, scale, resources)
+        } else {
+            false
+        };
+        frame.animating || has_pending
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    fn poll_async_refreshes(
+        surface: &Surface<B>,
+        drawn: &mut Drawn,
+        scene: &MapScene,
+        camera: Camera,
+    ) {
+        let mut removals: Vec<(usize, Layer)> = Vec::new();
+        let state = scene.state.borrow();
+        let prepared = state.prepared.as_ref();
+        for (group_index, group) in drawn.groups.iter_mut().enumerate() {
+            match group {
+                MountedGroup::Single { .. } => {}
+                MountedGroup::VectorRun {
+                    needs_reconcile, ..
+                } => {
+                    if needs_reconcile.get()
+                        && let Some(prepared) = prepared
+                    {
+                        for layer in group.reconcile_vector_tiles(prepared, camera, &scene.shared) {
+                            removals.push((group_index, layer));
+                        }
+                    }
+                }
+                MountedGroup::SymbolRun(symbol) => {
+                    for layer in symbol.poll_async_refresh() {
+                        removals.push((group_index, layer));
+                    }
                 }
             }
         }
-        frame.animating
+        drop(state);
+        if !removals.is_empty() {
+            surface.update(|tx| {
+                for (group_index, child) in &removals {
+                    tx[drawn.groups[*group_index].container()].remove(child);
+                }
+            });
+        }
     }
 
-    /// Records the surface whole.
+    /// Builds the mounted container groups for `prepared` at `camera`.
+    fn build_groups(
+        &self,
+        prepared: &mut PreparedMap,
+        camera: Camera,
+        live: &Binding<Camera>,
+        scale: f32,
+        resources: &dyn Resources,
+        shared: &Arc<Shared>,
+    ) -> (Vec<MountedGroup>, Vec<(usize, cherenkov::Content)>) {
+        let mut single_contents = Vec::new();
+        let mut groups = Vec::new();
+        prepared.painter.occupied_labels.clear();
+        for group in layer_groups(&prepared.style.layers) {
+            match group {
+                LayerGroup::Single(index) => {
+                    let layer = self.surface.layer();
+                    let mut region = None;
+                    let content = self.surface.record(|recorder| {
+                        region = Some(recorder.region(|recorder| {
+                            prepared.record_layer(recorder, index, camera, live, resources);
+                        }));
+                    });
+                    single_contents.push((groups.len(), content));
+                    groups.push(MountedGroup::Single {
+                        index,
+                        layer,
+                        region: region.expect("single layer region recorded"),
+                    });
+                }
+                LayerGroup::VectorRun { source, layers } => {
+                    let container = self.surface.layer();
+                    let mut group = MountedGroup::VectorRun {
+                        source,
+                        layers,
+                        container,
+                        mounted: HashMap::new(),
+                        pending: VecDeque::new(),
+                        #[cfg(target_arch = "wasm32")]
+                        prewarm_epoch: Rc::new(Cell::new(0)),
+                        #[cfg(target_arch = "wasm32")]
+                        needs_reconcile: Rc::new(Cell::new(false)),
+                    };
+                    let _ = group.reconcile_vector_tiles(prepared, camera, shared);
+                    groups.push(group);
+                }
+                LayerGroup::SymbolRun { layers } => {
+                    let container = self.surface.layer();
+                    let tile_ids = prepared.symbol_run_tile_ids(layers.clone(), camera.zoom);
+                    let mut state = Box::new(SymbolRunState {
+                        layers,
+                        container,
+                        mounted: Vec::new(),
+                        staged: Vec::new(),
+                        pending: VecDeque::new(),
+                        pending_camera: None,
+                        pending_bounds: Rect::ZERO,
+                        pending_tiles: HashSet::new(),
+                        symbol_camera: None,
+                        symbol_bounds: Rect::ZERO,
+                        symbol_tiles: HashSet::new(),
+                        registrations: Registrations::default(),
+                        pending_registrations: None,
+                        #[cfg(target_arch = "wasm32")]
+                        refresh_epoch: Rc::new(Cell::new(0)),
+                        #[cfg(target_arch = "wasm32")]
+                        async_result: Rc::new(RefCell::new(None)),
+                        #[cfg(target_arch = "wasm32")]
+                        in_flight_camera: None,
+                        #[cfg(target_arch = "wasm32")]
+                        in_flight_bounds: Rect::ZERO,
+                        #[cfg(target_arch = "wasm32")]
+                        in_flight_tiles: HashSet::new(),
+                    });
+                    let _ = state
+                        .stage_refresh(prepared, camera, scale, false, tile_ids, resources, shared);
+                    groups.push(MountedGroup::SymbolRun(state));
+                }
+            }
+        }
+        (groups, single_contents)
+    }
+
+    /// Installs the container layer tree for a new style, viewport, or scale.
     fn install(
         &self,
+        previous: Option<&Drawn>,
         resources: &dyn Resources,
         scene: &mut MapScene,
         frame: &ResolvedMapFrame,
         scale: f32,
     ) -> Option<Drawn> {
-        let mut drawn = None;
         let mut state = scene.state.borrow_mut();
-        let content = self.surface.record(|recorder| {
+        let (Some(prepared), Some(camera)) = (state.prepared.as_mut(), frame.camera) else {
+            drop(state);
+            let content = self.surface.record(|recorder| {
+                fill_viewport(recorder, frame.viewport, Color::new(MAP_BACKGROUND));
+            });
+            self.surface.update(|tx| {
+                if let Some(old) = previous {
+                    old.detach(tx, self.surface.root());
+                }
+                tx[self.surface.root()].transform(Affine::scale(f64::from(scale)));
+                tx[self.surface.root()].content(content);
+            });
+            return None;
+        };
+
+        let live = binding(camera);
+        let background = self.surface.layer();
+        let background_content = self.surface.record(|recorder| {
             fill_viewport(recorder, frame.viewport, Color::new(MAP_BACKGROUND));
-            let (Some(prepared), Some(camera)) = (state.prepared.as_mut(), frame.camera) else {
-                return;
-            };
-            let live = binding(camera);
-            let layers = prepared.record_layers(recorder, &live, resources);
-            let overlays = recorder.region(|recorder| {
+        });
+        let (groups, single_contents) =
+            self.build_groups(prepared, camera, &live, scale, resources, &scene.shared);
+        drop(state);
+
+        let overlays_layer = self.surface.layer();
+        let mut overlays = None;
+        let overlays_content = self.surface.record(|recorder| {
+            overlays = Some(recorder.region(|recorder| {
                 scene.painter.paint_overlays(
                     recorder,
                     camera,
@@ -2157,39 +3374,234 @@ impl<B: Backend> Retained<B> {
                     resources,
                 );
                 scene.registrations.end_frame();
-            });
-            drawn = Some(Drawn {
-                camera: live,
-                layers,
-                overlays,
-                overlay_epoch: scene.overlay_epoch.get(),
-            });
+            }));
         });
-        drop(state);
+
         self.surface.update(|tx| {
+            let root = self.surface.root();
+            if let Some(old) = previous {
+                old.detach(tx, root);
+            }
+            tx[root].clear_content();
             // The recording is in points; the root layer scales it to pixels.
-            tx[self.surface.root()].transform(Affine::scale(f64::from(scale)));
-            tx[self.surface.root()].content(content);
+            tx[root].transform(Affine::scale(f64::from(scale)));
+            tx[&background].content(background_content);
+            tx[root].push(&background);
+            for (group_index, content) in single_contents {
+                tx[groups[group_index].container()].content(content);
+            }
+            for group in &groups {
+                tx[root].push(group.container());
+            }
+            tx[&overlays_layer].content(overlays_content);
+            tx[root].push(&overlays_layer);
         });
-        drawn
+
+        Some(Drawn {
+            camera: live,
+            generation: frame.prepared_generation,
+            background,
+            groups,
+            overlays_layer,
+            overlays: overlays.expect("overlay region recorded"),
+            overlay_epoch: scene.overlay_epoch.get(),
+        })
     }
 
-    /// Follows a camera move in place.
-    fn follow(
+    /// Reconciles a new prepared map generation into the existing layer tree
+    /// in place, leaving unchanged vector tile layers and still-valid label
+    /// layers untouched.
+    fn reconcile_generation(
+        surface: &Surface<B>,
         drawn: &mut Drawn,
         scene: &mut MapScene,
         frame: &ResolvedMapFrame,
         camera: Camera,
+        scale: f32,
         resources: &dyn Resources,
     ) {
         let previous = drawn.camera.snapshot();
         let moved = camera.region != previous.region;
         if moved {
             drawn.camera.set(camera);
-            if let Some(prepared) = scene.state.borrow_mut().prepared.as_mut() {
-                prepared.follow_camera(&drawn.layers, previous, &drawn.camera, resources);
+        }
+        drawn.generation = frame.prepared_generation;
+
+        let mut removals: Vec<(usize, Layer)> = Vec::new();
+        {
+            let mut state = scene.state.borrow_mut();
+            if let Some(prepared) = state.prepared.as_mut() {
+                let mut cleared_labels = false;
+                for (group_index, group) in drawn.groups.iter_mut().enumerate() {
+                    match group {
+                        MountedGroup::Single { index, region, .. } => {
+                            region.record(|recorder| {
+                                prepared.record_layer(
+                                    recorder,
+                                    *index,
+                                    camera,
+                                    &drawn.camera,
+                                    resources,
+                                );
+                            });
+                        }
+                        MountedGroup::VectorRun { .. } => {
+                            for layer in
+                                group.reconcile_vector_tiles(prepared, camera, &scene.shared)
+                            {
+                                removals.push((group_index, layer));
+                            }
+                        }
+                        MountedGroup::SymbolRun(symbol) => {
+                            let new_tiles =
+                                prepared.symbol_run_tile_ids(symbol.layers.clone(), camera.zoom);
+                            let (active_camera, active_bounds, known_tiles) =
+                                symbol.active_coverage();
+                            let symbol_zoomed = active_camera.is_none_or(|recorded| {
+                                (recorded.zoom - camera.zoom).abs() > SYMBOL_ZOOM_TOLERANCE
+                            });
+                            let covered = active_camera.is_some_and(|recorded| {
+                                symbol_bounds_cover_viewport(recorded, active_bounds, camera)
+                            });
+                            let has_new_tiles = !new_tiles.is_subset(known_tiles);
+                            if symbol_zoomed || !covered || has_new_tiles {
+                                if !cleared_labels {
+                                    prepared.painter.occupied_labels.clear();
+                                    cleared_labels = true;
+                                }
+                                for layer in symbol.stage_refresh(
+                                    prepared,
+                                    camera,
+                                    scale,
+                                    symbol_zoomed,
+                                    new_tiles,
+                                    resources,
+                                    &scene.shared,
+                                ) {
+                                    removals.push((group_index, layer));
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
+
+        if !removals.is_empty() {
+            surface.update(|tx| {
+                for (group_index, child) in &removals {
+                    tx[drawn.groups[*group_index].container()].remove(child);
+                }
+            });
+        }
+
+        Self::update_overlays(drawn, scene, frame, camera, moved, resources);
+    }
+
+    /// Follows a camera move in place without touching unchanged tile layers.
+    fn follow(
+        surface: &Surface<B>,
+        drawn: &mut Drawn,
+        scene: &mut MapScene,
+        frame: &ResolvedMapFrame,
+        camera: Camera,
+        scale: f32,
+        resources: &dyn Resources,
+    ) {
+        let previous = drawn.camera.snapshot();
+        let moved = camera.region != previous.region;
+        let mut removals: Vec<(usize, Layer)> = Vec::new();
+        if moved {
+            drawn.camera.set(camera);
+            let zoomed = (previous.zoom - camera.zoom).abs() > f64::EPSILON;
+            let mut state = scene.state.borrow_mut();
+            if let Some(prepared) = state.prepared.as_mut() {
+                let mut cleared_labels = false;
+                for (group_index, group) in drawn.groups.iter_mut().enumerate() {
+                    match group {
+                        MountedGroup::Single { index, region, .. } => {
+                            let switched = prepared.layer_active(*index, previous.zoom)
+                                != prepared.layer_active(*index, camera.zoom);
+                            let reads_zoom = zoomed && prepared.layer_reads_zoom(*index);
+                            if switched || reads_zoom {
+                                region.record(|recorder| {
+                                    prepared.record_layer(
+                                        recorder,
+                                        *index,
+                                        camera,
+                                        &drawn.camera,
+                                        resources,
+                                    );
+                                });
+                            }
+                        }
+                        MountedGroup::VectorRun { layers, .. } => {
+                            let switched = layers.clone().any(|index| {
+                                prepared.layer_active(index, previous.zoom)
+                                    != prepared.layer_active(index, camera.zoom)
+                            });
+                            if switched {
+                                for layer in
+                                    group.reconcile_vector_tiles(prepared, camera, &scene.shared)
+                                {
+                                    removals.push((group_index, layer));
+                                }
+                            }
+                        }
+                        MountedGroup::SymbolRun(symbol) => {
+                            let switched = symbol.layers.clone().any(|index| {
+                                prepared.layer_active(index, previous.zoom)
+                                    != prepared.layer_active(index, camera.zoom)
+                            });
+                            let (active_camera, active_bounds, _) = symbol.active_coverage();
+                            let symbol_zoomed = active_camera.is_none_or(|recorded| {
+                                (recorded.zoom - camera.zoom).abs() > SYMBOL_ZOOM_TOLERANCE
+                            });
+                            let out_of_bounds = active_camera.is_none_or(|recorded| {
+                                !symbol_bounds_cover_viewport(recorded, active_bounds, camera)
+                            });
+                            if symbol_zoomed || switched || out_of_bounds {
+                                if !cleared_labels {
+                                    prepared.painter.occupied_labels.clear();
+                                    cleared_labels = true;
+                                }
+                                let tile_ids = prepared
+                                    .symbol_run_tile_ids(symbol.layers.clone(), camera.zoom);
+                                for layer in symbol.stage_refresh(
+                                    prepared,
+                                    camera,
+                                    scale,
+                                    symbol_zoomed || switched,
+                                    tile_ids,
+                                    resources,
+                                    &scene.shared,
+                                ) {
+                                    removals.push((group_index, layer));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if !removals.is_empty() {
+            surface.update(|tx| {
+                for (group_index, child) in &removals {
+                    tx[drawn.groups[*group_index].container()].remove(child);
+                }
+            });
+        }
+        Self::update_overlays(drawn, scene, frame, camera, moved, resources);
+    }
+
+    fn update_overlays(
+        drawn: &mut Drawn,
+        scene: &mut MapScene,
+        frame: &ResolvedMapFrame,
+        camera: Camera,
+        moved: bool,
+        resources: &dyn Resources,
+    ) {
         let epoch = scene.overlay_epoch.get();
         if moved || epoch != drawn.overlay_epoch {
             drawn.overlay_epoch = epoch;
@@ -2207,6 +3619,159 @@ impl<B: Backend> Retained<B> {
                 scene.registrations.end_frame();
             });
         }
+    }
+
+    fn commit_layer_mounts(
+        surface: &Surface<B>,
+        groups: &[MountedGroup],
+        adds: Vec<PendingMount>,
+        removes: &[(usize, Layer)],
+    ) {
+        if adds.is_empty() && removes.is_empty() {
+            return;
+        }
+        surface.update(|tx| {
+            for added in adds {
+                match added {
+                    PendingMount::VectorTile(group_index, key, content) => {
+                        let MountedGroup::VectorRun {
+                            container, mounted, ..
+                        } = &groups[group_index]
+                        else {
+                            unreachable!("vector tile add targets a VectorRun group");
+                        };
+                        let child = &mounted[&key].layer;
+                        tx[child].content(content);
+                        tx[container].push(child);
+                    }
+                    PendingMount::SymbolBucket(group_index, child_index, content) => {
+                        let MountedGroup::SymbolRun(symbol) = &groups[group_index] else {
+                            unreachable!("symbol bucket add targets a SymbolRun group");
+                        };
+                        let child = if symbol.staged.is_empty() {
+                            &symbol.mounted[child_index]
+                        } else {
+                            &symbol.staged[child_index]
+                        };
+                        tx[child].content(content);
+                        tx[&symbol.container].push(child);
+                    }
+                }
+            }
+            for (group_index, child) in removes {
+                tx[groups[*group_index].container()].remove(child);
+            }
+        });
+    }
+
+    /// Mounts queued tile and symbol-bucket child layers into the surface.
+    ///
+    /// Native targets mount every queued layer in one transaction; single-
+    /// threaded `wasm32` mounts at most one tile or one label bucket per frame
+    /// so no single browser frame exceeds 50 ms.
+    fn mount_pending(
+        surface: &Surface<B>,
+        drawn: &mut Drawn,
+        scene: &MapScene,
+        scale: f32,
+        resources: &dyn Resources,
+    ) -> bool {
+        let _ = (scene, resources);
+        #[cfg(target_arch = "wasm32")]
+        let mut remaining: usize = 1;
+        #[cfg(not(target_arch = "wasm32"))]
+        let mut remaining: usize = usize::MAX;
+
+        let mut adds: Vec<PendingMount> = Vec::new();
+        let mut removes: Vec<(usize, Layer)> = Vec::new();
+        let live = &drawn.camera;
+
+        for (group_index, group) in drawn.groups.iter_mut().enumerate() {
+            let MountedGroup::VectorRun {
+                mounted, pending, ..
+            } = group
+            else {
+                continue;
+            };
+            while remaining > 0
+                && let Some(item) = pending.pop_front()
+            {
+                let tile = item.tile;
+                let picture = item.picture;
+                let content = surface.record(|recorder| {
+                    recorder.picture(
+                        &picture,
+                        live.clone().map(move |camera| camera.tile_transform(tile)),
+                    );
+                });
+                mounted.insert(
+                    item.key.clone(),
+                    MountedTile {
+                        layer: surface.layer(),
+                    },
+                );
+                adds.push(PendingMount::VectorTile(group_index, item.key, content));
+                remaining -= 1;
+            }
+        }
+
+        let inv_scale = 1.0 / f64::from(scale.max(1.0));
+        for (group_index, group) in drawn.groups.iter_mut().enumerate() {
+            let MountedGroup::SymbolRun(symbol) = group else {
+                continue;
+            };
+            let Some(recorded) = symbol.pending_camera else {
+                continue;
+            };
+            while remaining > 0
+                && let Some(bucket) = symbol.pending.pop_front()
+            {
+                #[cfg(not(target_arch = "wasm32"))]
+                let PendingSymbolBucket::Picture(picture) = bucket;
+                #[cfg(target_arch = "wasm32")]
+                let picture = {
+                    let PendingSymbolBucket::Labels(labels) = bucket;
+                    let regs = symbol
+                        .pending_registrations
+                        .get_or_insert_with(Registrations::default);
+                    let mut cache = scene.cache.borrow_mut();
+                    record_one_symbol_bucket(&labels, scale, &mut cache, regs, resources)
+                };
+                let content = surface.record(|recorder| {
+                    recorder.picture(
+                        &picture,
+                        live.clone().map(move |live_camera| {
+                            camera_transform(recorded, live_camera).unwrap_or(Affine::IDENTITY)
+                                * Affine::scale(inv_scale)
+                        }),
+                    );
+                });
+                let child_index = symbol.staged.len();
+                symbol.staged.push(surface.layer());
+                adds.push(PendingMount::SymbolBucket(
+                    group_index,
+                    child_index,
+                    content,
+                ));
+                remaining -= 1;
+            }
+            if symbol.pending.is_empty() {
+                for old in symbol.mounted.drain(..) {
+                    removes.push((group_index, old));
+                }
+                symbol.mounted = std::mem::take(&mut symbol.staged);
+                symbol.symbol_camera = symbol.pending_camera.take();
+                symbol.symbol_bounds = symbol.pending_bounds;
+                symbol.symbol_tiles = std::mem::take(&mut symbol.pending_tiles);
+                if let Some(mut next_regs) = symbol.pending_registrations.take() {
+                    next_regs.end_frame();
+                    symbol.registrations = next_regs;
+                }
+            }
+        }
+
+        Self::commit_layer_mounts(surface, &drawn.groups, adds, &removes);
+        drawn.groups.iter().any(MountedGroup::has_pending)
     }
 }
 
@@ -2459,6 +4024,80 @@ impl MapPainter {
                     continue;
                 }
                 self.emit_label(scene, label, (x, y), registrations, resources);
+            }
+        }
+    }
+
+    /// Runs global collision placement for `symbol` layer `index` and files
+    /// each placed label into its `256×256`-point spatial bucket.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[expect(clippy::too_many_arguments, reason = "explicit render state")]
+    fn place_symbol_layer(
+        &mut self,
+        style: &MapStyle,
+        index: usize,
+        layer: &StyleLayer,
+        camera: Camera,
+        tiles: &SourceTiles,
+        render_bounds: Rect,
+        cache: &mut TileCache,
+        buckets: &mut BTreeMap<(i32, i32), Vec<PlacedLabel>>,
+    ) {
+        let source_name = layer
+            .source
+            .as_ref()
+            .unwrap_or_else(|| panic!("layer {} requires a vector source", layer.id));
+        let source_layer = layer
+            .source_layer
+            .as_ref()
+            .unwrap_or_else(|| panic!("layer {} requires source-layer", layer.id));
+        let source_tiles = tiles
+            .vector
+            .get(source_name)
+            .unwrap_or_else(|| panic!("vector source {source_name} was not prepared"));
+        for tile in source_tiles {
+            let Some(tile_layer) = tile.layers.get(source_layer) else {
+                continue;
+            };
+            for (feature_index, feature) in tile_layer.features.iter().enumerate() {
+                if !feature_visible(
+                    camera,
+                    tile.id,
+                    tile_layer.extent,
+                    &feature.geometry,
+                    render_bounds,
+                ) {
+                    continue;
+                }
+                let key = TileFeatureKey {
+                    fingerprint: style.fingerprint,
+                    source: source_name.clone(),
+                    tile: tile.id,
+                    layer: index,
+                    feature: feature_index,
+                };
+                let label = cache.labels.get_or_insert(
+                    &key,
+                    |label| label.as_ref().map_or(0, CachedLabel::byte_len),
+                    || self.shape_label(layer, camera, feature),
+                );
+                let Some(label) = label else {
+                    continue;
+                };
+                let (x, y) =
+                    camera.tile_point(tile.id, tile_layer.extent, label.anchor.0, label.anchor.1);
+                if !render_bounds.contains((x, y)) {
+                    continue;
+                }
+                let Some(transform) = self.try_place_label(label, (x, y)) else {
+                    continue;
+                };
+                let bx = (x / SYMBOL_BUCKET_SPAN).floor() as i32;
+                let by = (y / SYMBOL_BUCKET_SPAN).floor() as i32;
+                buckets
+                    .entry((bx, by))
+                    .or_default()
+                    .push(PlacedLabel { key, transform });
             }
         }
     }
@@ -2893,15 +4532,9 @@ impl MapPainter {
 
     /// The per-frame half of label painting: run collision against
     /// `occupied_labels` at the already-projected position and emit the
-    /// cached runs under the label transform.
-    fn emit_label(
-        &mut self,
-        scene: &mut impl ReplayDraw,
-        label: &CachedLabel,
-        position: (f64, f64),
-        registrations: &mut Registrations,
-        resources: &dyn Resources,
-    ) {
+    /// Checks global label collision for `label` at `position`, reserving its
+    /// bounding box and returning its drawing transform when it fits.
+    fn try_place_label(&mut self, label: &CachedLabel, position: (f64, f64)) -> Option<Affine> {
         let origin = label_origin(
             position,
             label.offset,
@@ -2934,12 +4567,24 @@ impl MapPainter {
             .iter()
             .any(|occupied| occupied.overlaps(bounds))
         {
-            return;
+            return None;
         }
         self.occupied_labels.push(bounds);
-        let transform = Affine::translate(center)
-            * Affine::rotate(label.angle)
-            * Affine::translate((-label.width * 0.5, -label.height * 0.5));
+        Some(
+            Affine::translate(center)
+                * Affine::rotate(label.angle)
+                * Affine::translate((-label.width * 0.5, -label.height * 0.5)),
+        )
+    }
+
+    /// Emits a label whose collision placement already succeeded at `transform`.
+    fn paint_placed_label(
+        scene: &mut impl ReplayDraw,
+        label: &CachedLabel,
+        transform: Affine,
+        registrations: &mut Registrations,
+        resources: &dyn Resources,
+    ) {
         let halo_stroke = Stroke::new(label.halo_width * 2.0);
         for run in &label.runs {
             let Some(font) = registrations.font(&run.font, resources) else {
@@ -2967,6 +4612,21 @@ impl MapPainter {
                 );
             });
         }
+    }
+
+    /// cached runs under the label transform.
+    fn emit_label(
+        &mut self,
+        scene: &mut impl ReplayDraw,
+        label: &CachedLabel,
+        position: (f64, f64),
+        registrations: &mut Registrations,
+        resources: &dyn Resources,
+    ) {
+        let Some(transform) = self.try_place_label(label, position) else {
+            return;
+        };
+        Self::paint_placed_label(scene, label, transform, registrations, resources);
     }
 
     #[expect(
@@ -3575,22 +5235,12 @@ fn collect_tile_layer_batches(
 /// Each style layer keeps its own fill and line batches in exact style paint
 /// order, and the whole tile picture is clipped to `[0, TILE_SIZE]^2` so
 /// adjacent tiles meet without double-blending overlapping buffer geometry.
-fn record_tile_run(
-    style_layers: &[StyleLayer],
-    active: &[usize],
-    camera: Camera,
+fn finish_tile_run_picture(
     tile: &VectorTile,
+    active_len: usize,
+    matched_features: usize,
+    layer_batches: &[LayerBatches],
 ) -> TilePicture {
-    let mut layer_batches: Vec<LayerBatches> = Vec::with_capacity(active.len());
-    let (mut matched_features, mut path_elements, mut max_path_elements) =
-        (0_usize, 0_usize, 0_usize);
-    for &index in active {
-        if let Some(batches) =
-            collect_tile_layer_batches(&style_layers[index], camera, tile, &mut matched_features)
-        {
-            layer_batches.push(batches);
-        }
-    }
     let empty = layer_batches.is_empty();
     let clip = Rect::new(0.0, 0.0, f64::from(TILE_SIZE), f64::from(TILE_SIZE));
     let picture = Picture::record(|scene| {
@@ -3598,7 +5248,7 @@ fn record_tile_run(
             return;
         }
         scene.clip(clip, |scene| {
-            for (fill_batches, line_batches) in &layer_batches {
+            for (fill_batches, line_batches) in layer_batches {
                 for batch in fill_batches.values() {
                     emit_fill_batch(scene, batch);
                 }
@@ -3608,7 +5258,8 @@ fn record_tile_run(
             }
         });
     });
-    for (fill_batches, line_batches) in &layer_batches {
+    let (mut path_elements, mut max_path_elements) = (0_usize, 0_usize);
+    for (fill_batches, line_batches) in layer_batches {
         for elements in fill_batches
             .values()
             .map(|batch| batch.path.elements().len())
@@ -3623,7 +5274,7 @@ fn record_tile_run(
         }
     }
     tracing::trace!(
-        layers = active.len(),
+        layers = active_len,
         tile = ?tile.id,
         matched_features,
         path_elements,
@@ -3640,6 +5291,113 @@ fn record_tile_run(
         max_path_elements,
         empty,
     }
+}
+
+fn record_tile_run(
+    style_layers: &[StyleLayer],
+    active: &[usize],
+    camera: Camera,
+    tile: &VectorTile,
+) -> TilePicture {
+    let mut layer_batches: Vec<LayerBatches> = Vec::with_capacity(active.len());
+    let mut matched_features = 0_usize;
+    for &index in active {
+        if let Some(batches) =
+            collect_tile_layer_batches(&style_layers[index], camera, tile, &mut matched_features)
+        {
+            layer_batches.push(batches);
+        }
+    }
+    finish_tile_run_picture(tile, active.len(), matched_features, &layer_batches)
+}
+
+#[cfg(target_arch = "wasm32")]
+async fn collect_tile_layer_batches_cooperative(
+    layer: &StyleLayer,
+    camera: Camera,
+    tile: &VectorTile,
+    matched_features: &mut usize,
+    slice_start: &mut Instant,
+) -> Option<LayerBatches> {
+    let source_layer = layer
+        .source_layer
+        .as_ref()
+        .unwrap_or_else(|| panic!("layer {} requires source-layer", layer.id));
+    let tile_layer = tile.layers.get(source_layer)?;
+    let mut fill_batches = BTreeMap::<ColorKey, FillBatch>::new();
+    let mut line_batches = BTreeMap::<LineKey, LineBatch>::new();
+    let space = TileSpace::new(camera, tile.id, tile_layer.extent);
+    for (feature_index, feature) in tile_layer.features.iter().enumerate() {
+        if feature_index.trailing_zeros() >= 5 && slice_start.elapsed() >= WASM_SLICE_BUDGET {
+            yield_macrotask().await;
+            *slice_start = Instant::now();
+        }
+        let context = EvaluationContext::new()
+            .with_zoom(camera.zoom)
+            .with_feature(feature.style.clone());
+        if !passes_filter(layer, &context) {
+            continue;
+        }
+        *matched_features += 1;
+        match layer.kind {
+            LayerKind::Fill | LayerKind::FillExtrusion => collect_fill(
+                &mut fill_batches,
+                &mut line_batches,
+                layer,
+                &context,
+                &space,
+                &feature.geometry,
+            ),
+            LayerKind::Line => collect_line(
+                &mut line_batches,
+                layer,
+                &context,
+                &space,
+                &feature.geometry,
+            ),
+            LayerKind::Circle => collect_circle(
+                &mut fill_batches,
+                &mut line_batches,
+                layer,
+                &context,
+                &space,
+                &feature.geometry,
+            ),
+            _ => unreachable!("only batched vector kinds record tile pictures"),
+        }
+    }
+    (!fill_batches.is_empty() || !line_batches.is_empty()).then_some((fill_batches, line_batches))
+}
+
+#[cfg(target_arch = "wasm32")]
+async fn record_tile_run_cooperative(
+    style_layers: &[StyleLayer],
+    active: &[usize],
+    camera: Camera,
+    tile: &VectorTile,
+) -> TilePicture {
+    let mut layer_batches: Vec<LayerBatches> = Vec::with_capacity(active.len());
+    let mut matched_features = 0_usize;
+    let mut slice_start = Instant::now();
+    for &index in active {
+        if slice_start.elapsed() >= WASM_SLICE_BUDGET {
+            yield_macrotask().await;
+            slice_start = Instant::now();
+        }
+        if let Some(batches) = collect_tile_layer_batches_cooperative(
+            &style_layers[index],
+            camera,
+            tile,
+            &mut matched_features,
+            &mut slice_start,
+        )
+        .await
+        {
+            layer_batches.push(batches);
+        }
+    }
+    yield_macrotask().await;
+    finish_tile_run_picture(tile, active.len(), matched_features, &layer_batches)
 }
 
 fn collect_fill(
@@ -4818,6 +6576,8 @@ mod tests {
             label_registrations: Registrations::default(),
             recorded: BTreeMap::new(),
             cache: Rc::clone(cache),
+            #[cfg(target_arch = "wasm32")]
+            prewarmed_symbols: BTreeMap::new(),
         }
     }
 
@@ -5043,6 +6803,162 @@ mod tests {
             harness.cache.borrow().pictures.recordings - after_first,
             1,
             "only the new tile's composite picture may record"
+        );
+    }
+
+    /// Reconciling a settled tile generation with the same style must keep the
+    /// container layer tree (`installs == 1`) and preserve unchanged tile child
+    /// layers in place so their Cherenkov picture domains survive pan-end.
+    #[test]
+    fn reconciling_a_new_generation_preserves_retained_tile_layers() {
+        let kept = TileId {
+            z: 14,
+            x: 101,
+            y: 100,
+        };
+        let dropped = TileId {
+            z: 14,
+            x: 100,
+            y: 100,
+        };
+        let added = TileId {
+            z: 14,
+            x: 102,
+            y: 100,
+        };
+        let mut style = fixture_style();
+        style.layers[0].properties.insert(
+            String::from("fill-color"),
+            maplibre_expr::Expr::Literal(maplibre_expr::Value::Color(maplibre_expr::Color::new(
+                0.13, 0.4, 0.67, 1.0,
+            ))),
+        );
+        let engine = Engine::<Raster>::new(RasterConfig::default()).expect("a CPU engine");
+        let mut harness = Harness::new(
+            engine,
+            &style,
+            "basemap",
+            vec![fixture_tile(dropped, 3), fixture_tile(kept, 3)],
+            manhattan_region(0.030, 0.050),
+        );
+        harness.frame();
+        assert_eq!(harness.retained.installs, 1);
+
+        let initial_mounted_tiles = |retained: &Retained<Raster>| -> HashSet<TileId> {
+            let (_, drawn) = retained.installed.as_ref().expect("installed");
+            drawn
+                .as_ref()
+                .expect("drawn")
+                .groups
+                .iter()
+                .find_map(|group| match group {
+                    MountedGroup::VectorRun { mounted, .. } => {
+                        Some(mounted.keys().map(|key| key.tile).collect())
+                    }
+                    _ => None,
+                })
+                .expect("fixture style has a VectorRun group")
+        };
+        assert_eq!(
+            initial_mounted_tiles(&harness.retained),
+            HashSet::from([dropped, kept])
+        );
+
+        let mounted_layer_id = |retained: &Retained<Raster>, tile: TileId| -> cherenkov::LayerId {
+            let (_, drawn) = retained.installed.as_ref().expect("installed");
+            drawn
+                .as_ref()
+                .expect("drawn")
+                .groups
+                .iter()
+                .find_map(|group| match group {
+                    MountedGroup::VectorRun { mounted, .. } => mounted
+                        .iter()
+                        .find(|(key, _)| key.tile == tile)
+                        .map(|(_, mounted_tile)| mounted_tile.layer.id()),
+                    _ => None,
+                })
+                .expect("tile must be mounted")
+        };
+
+        let kept_layer_before = mounted_layer_id(&harness.retained, kept);
+
+        harness.prepare(
+            vec![fixture_tile(kept, 3), fixture_tile(added, 3)],
+            manhattan_region(0.030, 0.050),
+            2,
+        );
+        harness.frame();
+
+        assert_eq!(
+            harness.retained.installs, 1,
+            "new tile generation must reconcile in place without reinstalling root layers"
+        );
+        assert_eq!(
+            initial_mounted_tiles(&harness.retained),
+            HashSet::from([kept, added])
+        );
+        let kept_layer_after = mounted_layer_id(&harness.retained, kept);
+        assert_eq!(
+            kept_layer_before, kept_layer_after,
+            "unchanged tile must keep its exact LayerId across generations"
+        );
+    }
+
+    /// Symbol layers compile into spatial bucket pictures with padded viewport
+    /// bounds so small pans translate existing bucket layers in place without
+    /// rebuilding the surface or replacing the bucket layers.
+    #[test]
+    fn symbol_run_reuses_spatial_buckets_within_padded_bounds() {
+        let region = manhattan_region(0.030, 0.050);
+        let camera = Camera::new(
+            region,
+            Viewport {
+                width: 800,
+                height: 600,
+            },
+            0,
+            22,
+        );
+        let tile_id = camera.visible_tiles(0.0, 0, 22, TILE_SIZE)[0];
+        let mut harness = cpu_harness(vec![fixture_tile(tile_id, 3)], region);
+        harness.frame();
+
+        let bucket_ids = |retained: &Retained<Raster>| -> Vec<cherenkov::LayerId> {
+            let (_, drawn) = retained.installed.as_ref().expect("installed");
+            drawn
+                .as_ref()
+                .expect("drawn")
+                .groups
+                .iter()
+                .find_map(|group| match group {
+                    MountedGroup::SymbolRun(state) => {
+                        Some(state.mounted.iter().map(Layer::id).collect())
+                    }
+                    _ => None,
+                })
+                .expect("fixture style has a SymbolRun group")
+        };
+        let before = bucket_ids(&harness.retained);
+        assert!(
+            !before.is_empty(),
+            "visible symbol labels must mount into at least one spatial bucket layer"
+        );
+
+        // Pan slightly well inside the 0.5× viewport padded symbol bounds.
+        let panned = Region::new(
+            Coordinate::from_degrees(40.7590, -73.9840).expect("valid coordinate"),
+            0.030,
+            0.050,
+        );
+        harness.region.set(panned);
+        harness.frame();
+
+        assert_eq!(harness.retained.installs, 1);
+        assert_eq!(
+            bucket_ids(&harness.retained),
+            before,
+            "panning inside padded symbol bounds must reuse mounted bucket layers"
         );
     }
 

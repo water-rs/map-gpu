@@ -102,6 +102,7 @@ fn decode_image(id: TileId, bytes: &[u8]) -> Result<image::DynamicImage, MapLoad
 }
 
 impl VectorTile {
+    #[cfg(any(not(target_arch = "wasm32"), test))]
     pub fn decode(id: TileId, bytes: Vec<u8>) -> Result<Self, MapLoadError> {
         let byte_len = bytes.len();
         let reader = Reader::new(bytes).map_err(|error| MapLoadError::VectorTile {
@@ -139,6 +140,80 @@ impl VectorTile {
                             geometry: feature.geometry,
                         })
                         .collect(),
+                },
+            );
+        }
+        Ok(Self {
+            id,
+            layers,
+            byte_len,
+        })
+    }
+
+    /// Decodes a vector tile cooperatively on single-threaded `wasm32`,
+    /// yielding to the browser macrotask queue whenever a time slice reaches
+    /// `slice_budget` so large urban tiles never trigger a >50 ms long task.
+    #[cfg(target_arch = "wasm32")]
+    pub async fn decode_cooperative<F, Fut>(
+        id: TileId,
+        bytes: Vec<u8>,
+        slice_budget: core::time::Duration,
+        mut yield_slice: F,
+    ) -> Result<Self, MapLoadError>
+    where
+        F: FnMut() -> Fut,
+        Fut: core::future::Future<Output = ()>,
+    {
+        let byte_len = bytes.len();
+        let mut slice_start = web_time::Instant::now();
+        let reader = Reader::new(bytes).map_err(|error| MapLoadError::VectorTile {
+            z: id.z,
+            x: id.x,
+            y: id.y,
+            message: error.to_string(),
+        })?;
+        if slice_start.elapsed() >= slice_budget {
+            yield_slice().await;
+            slice_start = web_time::Instant::now();
+        }
+        let metadata = reader
+            .get_layer_metadata()
+            .map_err(|error| MapLoadError::VectorTile {
+                z: id.z,
+                x: id.x,
+                y: id.y,
+                message: error.to_string(),
+            })?;
+        let mut layers = HashMap::with_capacity(metadata.len());
+        for layer in metadata {
+            if slice_start.elapsed() >= slice_budget {
+                yield_slice().await;
+                slice_start = web_time::Instant::now();
+            }
+            let raw_features = reader.get_features(layer.layer_index).map_err(|error| {
+                MapLoadError::VectorTile {
+                    z: id.z,
+                    x: id.x,
+                    y: id.y,
+                    message: error.to_string(),
+                }
+            })?;
+            let mut features = Vec::with_capacity(raw_features.len());
+            for (index, feature) in raw_features.into_iter().enumerate() {
+                if index.trailing_zeros() >= 6 && slice_start.elapsed() >= slice_budget {
+                    yield_slice().await;
+                    slice_start = web_time::Instant::now();
+                }
+                features.push(TileFeature {
+                    style: style_feature(&feature),
+                    geometry: feature.geometry,
+                });
+            }
+            layers.insert(
+                layer.name,
+                TileLayer {
+                    extent: layer.extent,
+                    features,
                 },
             );
         }
