@@ -38,7 +38,7 @@ async fn fetch_on_background_executor(
         });
     }
     let bytes = response
-        .into_bytes_with_limit(limit)
+        .into_bytes_with_limit(u64::try_from(limit).unwrap_or(u64::MAX))
         .await
         .map_err(|error| MapLoadError::ResponseLimit {
             url: url.clone(),

@@ -73,13 +73,13 @@ waterui-text = { version = "0.5.1", default-features = false, features = ["syste
 waterui-url = { version = "0.5.1", features = ["std"] }
 
 [target.'cfg(target_vendor = "apple")'.dependencies]
-zenwave = { version = "0.12.0", default-features = false, features = ["hyper-backend", "native-tls"] }
+zenwave = { version = "0.14.0", default-features = false, features = ["hyper-backend", "native-tls"] }
 
 [target.'cfg(target_os = "android")'.dependencies]
-zenwave = { version = "0.12.0", default-features = false, features = ["hyper-backend", "rustls"] }
+zenwave = { version = "0.14.0", default-features = false, features = ["hyper-backend", "rustls"] }
 
 [target.'cfg(all(not(target_arch = "wasm32"), not(any(target_vendor = "apple", target_os = "android"))))'.dependencies]
-zenwave = { version = "0.12.0", default-features = false, features = ["hyper-backend", "rustls"] }
+zenwave = { version = "0.14.0", default-features = false, features = ["hyper-backend", "rustls"] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 blocking = "1.7.0"
@@ -89,7 +89,7 @@ rayon = "1.12"
 getrandom = { version = "0.2", features = ["js"] }
 wasm-bindgen-futures = { version = "0.4", default-features = false }
 web-time = "1"
-zenwave = { version = "0.12.0", default-features = false }
+zenwave = { version = "0.14.0", default-features = false }
 
 [dev-dependencies]
 num-traits = { version = "0.2", default-features = false }
