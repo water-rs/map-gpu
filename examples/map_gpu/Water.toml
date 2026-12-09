@@ -1,0 +1,10 @@
+[package]
+name = "Map GPU Example"
+bundle_identifier = "dev.waterui.examples.mapgpu"
+
+# The GPU map realization fetches its style and vector tiles over HTTPS.
+# Without this, Android denies the app DNS resolution outright and every
+# tile request fails with EAI_NODATA.
+[permissions.internet]
+enable = true
+description = "Required to download map tiles"
