@@ -200,7 +200,11 @@ impl MapStyle {
         .await?;
         let style_url_text = style_url.to_string();
         let document_fingerprint = fingerprint(&bytes);
+        #[cfg(target_arch = "wasm32")]
+        crate::wasm_yield_macrotask().await;
         let raw: RawStyle = unblock(move || parse_json(style_url_text, &bytes)).await?;
+        #[cfg(target_arch = "wasm32")]
+        crate::wasm_yield_macrotask().await;
         if raw.version != 8 {
             return Err(MapLoadError::Unsupported(format!(
                 "MapLibre style version {} (expected 8)",
@@ -226,12 +230,26 @@ impl MapStyle {
                 .into_iter()
                 .collect::<Result<BTreeMap<_, _>, _>>()
         };
+        #[cfg(not(target_arch = "wasm32"))]
         let layers = unblock(move || {
             raw.layers
                 .into_iter()
                 .map(compile_layer)
                 .collect::<Result<Vec<_>, _>>()
         });
+        #[cfg(target_arch = "wasm32")]
+        let layers = async move {
+            let mut compiled = Vec::with_capacity(raw.layers.len());
+            let mut slice_start = web_time::Instant::now();
+            for raw_layer in raw.layers {
+                if slice_start.elapsed() >= crate::WASM_SLICE_BUDGET {
+                    crate::wasm_yield_macrotask().await;
+                    slice_start = web_time::Instant::now();
+                }
+                compiled.push(compile_layer(raw_layer)?);
+            }
+            Ok::<_, MapLoadError>(compiled)
+        };
         let (sources, layers) = futures::try_join!(sources, layers)?;
         let style = Self {
             sources,

@@ -55,7 +55,6 @@ image = { version = "0.25.10", default-features = false, features = [
 kurbo = "0.13"
 lru = "0.19"
 maplibre-expr = "0.3.2"
-mvt-reader = "2.4.0"
 nami = "0.14"
 native-executor = "0.8.0"
 rustc-hash = "2"

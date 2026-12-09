@@ -140,10 +140,7 @@ fn rectangle(left: f32, top: f32, right: f32, bottom: f32) -> Geometry<f32> {
 }
 
 fn feature(geometry: Geometry<f32>) -> TileFeature {
-    TileFeature {
-        geometry,
-        style: maplibre_expr::Feature::default(),
-    }
+    TileFeature::from_geometry(geometry, maplibre_expr::Feature::default())
 }
 
 /// One tile of the city. Roads run every quarter of a tile, parks and water
