@@ -2,6 +2,7 @@ name: CI
 
 permissions:
   contents: read
+  actions: read
 
 on:
   push:
@@ -96,6 +97,14 @@ jobs:
           GITHUB_TOKEN: ${{ github.token }}
         run: uv run "${{ steps.test-fonts.outputs.script }}"
       - uses: taiki-e/install-action@nextest
+      - name: Build test binaries for WARP staging on Windows
+        if: runner.os == 'Windows'
+        run: cargo nextest run --no-run --workspace --all-targets --all-features
+      - name: Install current WARP on Windows
+        if: runner.os == 'Windows'
+        uses: water-rs/waterui/.github/actions/install-warp@main
+        with:
+          profile-dirs: target/debug
       - run: cargo nextest run --workspace --all-targets --all-features
 
   lint:
@@ -161,12 +170,22 @@ jobs:
         run: rustc --version && cargo --version
       - run: cargo check --workspace --all-features
 
+  gallery:
+    name: Visual Gallery
+    needs: bump
+    uses: water-rs/.github/.github/workflows/visual-gallery.yml@main
+    with:
+      backend: hydrolysis
+      platform: linux
+      path: examples/map_gpu
+      artifact-name: "map-gpu-visual-gallery"
+
   result:
     # The single check the `main` ruleset requires: it passes when every
     # job passed or was skipped (release-plz bump pull requests skip all).
     name: CI result
     if: always()
-    needs: [bump, test, lint, msrv]
+    needs: [bump, test, lint, msrv, gallery]
     runs-on: ubuntu-latest
     steps:
       - name: Check job results
