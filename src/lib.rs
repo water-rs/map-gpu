@@ -63,6 +63,33 @@ where
     core::future::ready(f())
 }
 
+/// Target cooperative main-thread time slice on `wasm32`, keeping every
+/// background macrotask well below Chrome's 50 ms long-task threshold.
+#[cfg(target_arch = "wasm32")]
+pub(crate) const WASM_SLICE_BUDGET: Duration = Duration::from_millis(4);
+
+/// Yields to the browser macrotask queue (`setTimeout(0)`) so single-threaded
+/// wasm32 style compilation, MVT decoding, sub-tile recording, and symbol
+/// placement run in bounded macrotasks separate from `requestAnimationFrame`.
+#[cfg(target_arch = "wasm32")]
+pub(crate) async fn wasm_yield_macrotask() {
+    native_executor::sleep(Duration::ZERO).await;
+}
+
+/// Spawns a cooperative background future on `wasm32` starting in its own
+/// `setTimeout(0)` macrotask so it never stacks onto the calling
+/// `requestAnimationFrame` callback or Hydrolysis's frame executor drain.
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn spawn_wasm_background<F>(fut: F)
+where
+    F: core::future::Future<Output = ()> + 'static,
+{
+    wasm_bindgen_futures::spawn_local(async move {
+        wasm_yield_macrotask().await;
+        fut.await;
+    });
+}
+
 /// Retry policy for transient style, source, and vector-tile request failures.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MapNetworkRetryPolicy {
