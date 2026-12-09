@@ -76,10 +76,10 @@ waterui-url = { version = "0.5.1", features = ["std"] }
 zenwave = { version = "0.14.0", default-features = false, features = ["hyper-backend", "native-tls"] }
 
 [target.'cfg(target_os = "android")'.dependencies]
-zenwave = { version = "0.14.0", default-features = false, features = ["hyper-backend", "rustls"] }
+zenwave = { version = "0.14.0", default-features = false, features = ["hyper-backend", "rustls-ring"] }
 
 [target.'cfg(all(not(target_arch = "wasm32"), not(any(target_vendor = "apple", target_os = "android"))))'.dependencies]
-zenwave = { version = "0.14.0", default-features = false, features = ["hyper-backend", "rustls"] }
+zenwave = { version = "0.14.0", default-features = false, features = ["hyper-backend", "rustls-ring"] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 blocking = "1.7.0"
