@@ -27,6 +27,6 @@ undocumented_unsafe_blocks = "warn"
 multiple_crate_versions = "allow"
 
 [dependencies]
-waterui = { version = ">=0.5.2, <0.7", features = ["gpu", "map-gpu"] }
+waterui = { git = "https://github.com/water-rs/waterui", branch = "main", features = ["gpu", "map-gpu"] }
 waterui-map-gpu = { path = "../.." }
-waterui-url = ">=0.5.1, <0.7"
+waterui-url = "0.6.0"
